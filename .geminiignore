@@ -1,0 +1,23 @@
+# Keep local data, credentials and generated artifacts out of Gemini context.
+.local/
+.cache/
+outputs/
+.env
+.env.*
+.vercel/
+.git/
+.venv/
+node_modules/
+web/dist/
+test-results/
+playwright-report/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.sqlite*
+*.db*
+*.key
+*.pem
+*.log
+*.bundle
+owner-setup.code
