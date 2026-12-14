@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+from conftest import login
 from fastapi.testclient import TestClient
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -19,6 +20,7 @@ from studio import api, sharing
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "HOME", tmp_path)
     with TestClient(api.app, headers={"X-Docky": "local"}) as app:
+        login(app)
         yield app
 
 

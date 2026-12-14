@@ -1868,3 +1868,117 @@ button.destructive:hover {
   font-size: 14px;
   text-decoration: underline;
 }
+.owner-gate {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: clamp(16px, 5vh, 54px) 16px;
+  background:
+    radial-gradient(ellipse at 50% 0%, #eae6ff 0, transparent 70%), #f7f8fc;
+}
+.owner-gate section {
+  max-width: 446px;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  box-shadow: 0 12px 45px #37265c0c;
+  background: white;
+  padding: clamp(22px, 5vw, 38px);
+}
+.owner-logo {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 25px;
+  font-weight: 770;
+  letter-spacing: -0.8px;
+  margin-bottom: 28px;
+}
+.owner-gate h1 {
+  font-size: 38px;
+  margin-bottom: 8px;
+}
+.owner-gate p,
+.owner-gate small {
+  color: var(--muted);
+  line-height: 1.55;
+}
+.owner-gate .ai-error {
+  color: #942736;
+  margin: 12px 0;
+}
+.owner-gate form {
+  margin: 22px 0;
+  display: grid;
+  gap: 16px;
+}
+.owner-gate label {
+  font-weight: 600;
+  display: grid;
+  gap: 6px;
+}
+.owner-gate input {
+  display: block;
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: 9px;
+  border: 1px solid #cbd0e0;
+  background: #fff;
+  font-weight: 450;
+  font-size: 16px;
+}
+.owner-gate small {
+  font-size: 12px;
+  font-weight: 430;
+}
+.owner-gate button {
+  padding: 12px;
+  margin-top: 6px;
+  width: 100%;
+  font-size: 14px;
+}
+.owner-gate .owner-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.studio .bar .sign-out span {
+  display: none;
+}
+@media (max-width: 1050px) {
+  .library-bar .sign-out span {
+    display: none;
+  }
+}
+@media (max-width: 440px) {
+  .library-bar .sign-out {
+    padding: 4px;
+  }
+  .library-bar .brand {
+    font-size: 0;
+    gap: 0;
+  }
+  .library-bar .brand img {
+    display: block;
+  }
+  .studio .bar {
+    gap: 4px;
+    padding-inline: 8px;
+  }
+}
+.owner-gate:has(input[name="code"]) {
+  padding-block: 18px;
+}
+.owner-gate:has(input[name="code"]) section {
+  padding-block: 23px;
+}
+.owner-gate:has(input[name="code"]) .owner-logo {
+  margin-bottom: 16px;
+}
+.owner-gate:has(input[name="code"]) form {
+  gap: 12px;
+  margin: 18px 0 14px;
+}
+.owner-gate:has(input[name="code"]) input {
+  padding-block: 9px;
+}

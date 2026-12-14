@@ -2,6 +2,7 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
+from conftest import login
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -14,6 +15,7 @@ forms = Path("fixtures")
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "HOME", tmp_path)
     with TestClient(api.app, headers={"X-Docky": "local"}) as app:
+        login(app)
         yield app
 
 
@@ -127,6 +129,7 @@ def test_release_into_clean_workspace(client, monkeypatch, tmp_path, fixture):
     assert client.get(url + "/export/2").status_code == 409
     assert client.get(url + "?revision=2").json()["reviewer"] == "Test User"
     monkeypatch.setattr(api, "HOME", tmp_path / "clean")
+    login(client)
     assert not client.get("/api/projects").json()
     copy = upload(client, "copy.zip", data)
     assert copy["approved"] is None and copy["report"] is None
@@ -526,7 +529,8 @@ def test_upgrade_legacy_project_keeps_ids_and_revisions(tmp_path, monkeypatch):
         )
     old.commit()
     old.close()
-    with TestClient(api.app) as c:
+    with TestClient(api.app, headers={"X-Docky": "local"}) as c:
+        login(c)
         for _ in range(2):
             state = c.get("/api/projects/" + legacy).json()
             assert state["workspace"] == state["document"] == state["id"] == legacy

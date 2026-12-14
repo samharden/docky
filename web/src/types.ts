@@ -142,6 +142,7 @@ export async function api<T>(
         }
       : {},
   );
+  if (r.status === 401) window.dispatchEvent(new Event("docky:expired"));
   if (!r.ok) {
     const error = await r.json().catch(() => ({}));
     throw new Error(

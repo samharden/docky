@@ -1,3 +1,4 @@
+import { SignOut } from "./OwnerGate";
 import { useState, useRef, type ReactNode, type PointerEvent } from "react";
 import {
   ChevronLeft,
@@ -309,6 +310,7 @@ export function FieldDesigner({ p, brand, manage, open, run, editing }: Props) {
             <Undo2 />
             Undo
           </button>
+          <SignOut />
         </div>
       </header>
       <div className="workspace">

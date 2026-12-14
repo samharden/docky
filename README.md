@@ -2,7 +2,7 @@
 
 Turn blank PDFs, scans and photos into reusable interviews. Create a packet, share it through one invitation and review completed documents in the studio. Docky runs locally with SQLite or on Vercel with Postgres. No Docker or API key is required.
 
-[Deploy from GitHub to Vercel](docs/VERCEL.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
+[Deploy from GitHub to Vercel](docs/VERCEL.md) · [Security review](SECURITY.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
 
 ![Docky project library](docs/library.png)
 
@@ -20,6 +20,14 @@ Use **Map fields → Edit mapping → Show this question** to select a controlli
 **Organize with Jev** offers duplicate answers, section labels and conditional follow-ups. Preview each group of up to eight questions. Analysis is optional and uses your TypeSafe key. It sends the displayed question metadata and candidate prompts. It excludes answer values and PDF pages. Each analysis can incur charges. Select proposals and apply them in a new revision. Check all changes before sharing. The packet matcher and manual rule editor work without a key.
 
 **Pilot for fictional data only.** Use the Florida form as a regression fixture. Verify revision and suitability independently before any real use. Template approval in this app does not establish legal accuracy or make a document filing-ready.
+
+## Owner sign-in
+
+Open Docky after starting the server. On first use, open the one-time code file at `.local/owner-setup.code` inside the project folder or in your configured `DOCKY_HOME`. On macOS, use Finder → Go → Go to Folder to open the hidden directory. Paste the code into Docky, choose a username and a unique password of at least 15 characters. Keep these credentials private. The code is removed after setup. Existing local projects stay in place.
+
+Use **Sign out** in the top bar when you finish. Sessions expire after 15 minutes of inactivity or eight hours total. Unsaved work may be lost on expiry. Close old tabs when upgrading. To change or recover the local owner login, run `./owner-reset` in the project directory with the same data directory as the server. It prompts privately for a password and revokes previous sessions. Protect your OS account and data folder. Hosted users configure credentials in [Vercel](docs/VERCEL.md).
+
+Recipients use the original invitation URL. Never give a recipient your owner password or setup code. Read the [security review](SECURITY.md) before considering client information.
 
 ## Start locally
 
@@ -75,7 +83,7 @@ Open an interview, resolve mapping blockers and choose **Share**. The pilot allo
 - **Internet link** starts an optional [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) to an isolated recipient service on a separate loopback port. The cloudflared executable must be on PATH or at `.cache/cloudflared`. For a fresh installation on macOS, use `brew install cloudflared`. Quick Tunnels are temporary development connections. Form pages and answers travel through Cloudflare. Keep Docky running and the computer awake. Restarting the server ends those internet links. Never point a tunnel at the studio on port 8123.
 - Set an expiration from one hour to seven days. Optional notes are private to the editor. Copy the link while it is displayed. Anyone with the full URL can use the invitation. A single submission closes it. This provides no identity verification. Each invitation stays with the revision it was created for, even if you edit the questions afterward.
 - The recipient completes the interview, reviews the PDF, enters their name and selects **Submit form**. The name identifies the sender in the dashboard. It is self-reported and does not sign or modify the PDF. **Download my PDF** saves the same PDF sent to the creator. Download before leaving or refreshing the confirmation screen. The link stays closed. Choose **Save progress** to store answers and resume with the same link before expiry. Unsaved edits disappear on reload. Anyone holding this link can read saved responses. Submission and revocation clear the draft. Expired links cannot be reopened. Expired draft records are cleared when the owner opens the interview’s share list. In **Share → Links & submissions**, download the resulting PDF and inspect any layout warnings. Each submission is stored separately on this device. Revoke an unused link there, or use **Stop internet sharing** to revoke every active internet link across the studio. After the last submission, automatic shutdown allows up to about two minutes for the PDF to transfer.
-- Automated tests use a separate database, a loopback recipient server and a simulated tunnel. Live internet access was left untested. The local studio has no login or built-in database encryption. This is a demonstration workflow, unsuitable for confidential client forms.
+- Automated tests use a separate database, a loopback recipient server and a simulated tunnel. Live internet access was left untested. The local studio requires owner sign-in and has no built-in database encryption. This is a demonstration workflow, unsuitable for confidential client forms.
 
 [Share dialog](docs/share.png) · [Recipient on mobile](docs/recipient.png)
 
@@ -140,10 +148,10 @@ UV_CACHE_DIR="$PWD/.cache/uv" uv sync --frozen
 .venv/bin/python -m pytest -q
 .venv/bin/python -m studio.doctor
 npm --prefix web run build
-DOCKY_HOME="$PWD/.cache/browser-test" PORT=8124 ./start
+npm --prefix web test
 ```
 
-In a second terminal with Google Chrome installed, run `npm --prefix web test`. This uses a temporary browser profile against port 8124 and creates synthetic projects. Use a separate data directory from the normal studio.
+The browser suite requires Google Chrome and a free port 8124. It starts an isolated local server with a temporary library and a random test password. It never uses your owner login.
 
 Backend tests cover packet assembly, branching, saved drafts, review, submission history, recipient downloads, placement revisions, multiline rendering, whole-page AI review, deletion, form placement, scans, photos, link scope, expiration, revocation, concurrent submissions, key handling, request privacy, response validation, caching, answer formats, stale output, repair, form classification, approval invalidation, hidden answers, layout stress, independent custom cases, draft preview parity with saved output, and reimport of both example packages into empty SQLite stores. Browser tests cover the submissions dashboard, PDF download parity, field type changes, multiline interviews, project deletion, court form placement, simulated visual lookup, scan-to-PDF submission, field drawing and resizing, simulated Jev analysis, retries, offline suggestions, project management, independent interviews, upload, generated PDF inspection, repair, editing, export, and a 390 × 844 viewport. This is a browser emulation on a Mac.
 
@@ -167,11 +175,11 @@ For forms without grouped choices, expand **Experimental docassemble export** af
 
 In local mode, SQLite in `.local/studio.sqlite` stores saved drafts, submitted answers, corrections, review decisions, imported PDFs, saved layouts, invitation hashes, submitter names, submission times, submitted PDFs, mapping history, test data, review names, reports and generated PDFs. The latest output per revision and kind is retained. New matter clears the UI and always starts from the blank source. It does not securely erase previously generated files. The reusable ZIP includes only the source and automation metadata. Never use prior matters as source PDFs or include identifying data in author labels.
 
-Local mode has no authentication, built-in encryption at rest, secure deletion or multiuser isolation. Keep it on loopback. See the [hosted setup](docs/VERCEL.md) for Vercel storage and access controls. Processing uses a separate worker process with a 25-second timeout and a 12 MiB file cap, 40 pages and 500 widgets. This is not a security sandbox. Only open trusted public blank forms and trusted Docky packages.
+Local mode has one owner account. It lacks built-in encryption at rest, secure deletion and multiuser isolation. Keep it on loopback. See the [hosted setup](docs/VERCEL.md) for Vercel storage and access controls. Processing uses a separate worker process with a 25-second timeout and a 12 MiB file cap, 40 pages and 500 widgets. This is not a security sandbox. Only open trusted public blank forms and trusted Docky packages.
 
 ## License
 
-Docky’s original code and documentation are available under the [MIT license](LICENSE). Third-party forms and dependencies retain their own terms. The fictional visitor examples are Docky fixtures.
+Docky’s original code and documentation are available under the [Security review](SECURITY.md) · [MIT license](LICENSE). Third-party forms and dependencies retain their own terms. The fictional visitor examples are Docky fixtures.
 
 ## Fixture provenance
 

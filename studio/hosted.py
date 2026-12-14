@@ -1,43 +1,15 @@
 """Single-owner hosted mode. All persistent state lives in a dedicated Postgres database."""
 
-import base64
-import binascii
 import os
-import secrets
 import sqlite3
 from contextlib import contextmanager
 from threading import Lock
 
-from fastapi import HTTPException, Response
+from fastapi import HTTPException
 
 HOSTED = os.getenv("VERCEL") == "1" or os.getenv("DOCKY_HOSTED") == "1"
 _initialized = False
 _lock = Lock()
-
-
-def authenticate(request):
-    password = os.getenv("DOCKY_ADMIN_PASSWORD", "")
-    if len(password) < 20 or not os.getenv("DATABASE_URL"):
-        return Response(
-            "Configure DATABASE_URL and a DOCKY_ADMIN_PASSWORD of at least 20 characters.",
-            503,
-        )
-    scheme, _, value = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() == "basic":
-        try:
-            if secrets.compare_digest(
-                base64.b64decode(value, validate=True), ("docky:" + password).encode()
-            ):
-                return None
-        except (binascii.Error, ValueError):
-            pass
-    return Response(
-        status_code=401,
-        headers={
-            "WWW-Authenticate": 'Basic realm="Docky", charset="UTF-8"',
-            "Cache-Control": "no-store",
-        },
-    )
 
 
 class Row(dict):
@@ -92,6 +64,7 @@ class Connection:
 
 
 def initialize(conn):
+    from .auth import SCHEMA
     from .sharing import COLUMNS
 
     global _initialized
@@ -118,6 +91,7 @@ def initialize(conn):
                     submitted DOUBLE PRECISION,pdf BYTEA,issues INTEGER,submitter TEXT);
                 CREATE INDEX IF NOT EXISTS submissions_by_time ON invitations(submitted DESC) WHERE submitted IS NOT NULL;
             """)
+            conn.execute(SCHEMA)
             for col in COLUMNS:
                 conn.execute(
                     "ALTER TABLE invitations ADD COLUMN IF NOT EXISTS "

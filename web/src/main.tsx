@@ -1,3 +1,4 @@
+import { SignOut, OwnerGate } from "./OwnerGate";
 import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
@@ -293,6 +294,7 @@ function App() {
                 <i /> {hosted ? "Hosted workspace" : "Local workspace"}{" "}
                 <Activity />
               </button>
+              <SignOut />
               {diag && (
                 <div className="popover">
                   <b>
@@ -482,4 +484,8 @@ function App() {
     </>
   );
 }
-createRoot(document.getElementById("root")!).render(<App />);
+createRoot(document.getElementById("root")!).render(
+  <OwnerGate>
+    <App />
+  </OwnerGate>,
+);

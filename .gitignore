@@ -22,3 +22,5 @@ outputs/
 *.bundle
 coverage/
 playwright-report/
+
+owner-setup.code

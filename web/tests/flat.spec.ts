@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./owner";
 
 test("scan to an interview, single-use link and completed document", async ({
   page,

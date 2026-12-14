@@ -2,6 +2,7 @@ import json
 import stat
 
 import pytest
+from conftest import login
 from fastapi.testclient import TestClient
 
 from studio import api, jev
@@ -12,6 +13,7 @@ from studio.model import Spec, resolve
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "HOME", tmp_path)
     with TestClient(api.app, headers={"X-Docky": "local"}) as client:
+        login(client)
         yield client
 
 

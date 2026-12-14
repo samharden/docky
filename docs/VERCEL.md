@@ -22,14 +22,15 @@ If you received the Git bundle, run `git clone Docky.bundle Docky` and `cd Docky
 | Variable | Value |
 | --- | --- |
 | `DATABASE_URL` | Postgres URI, including the provider’s TLS options. If an integration supplies a differently named variable, copy its value here. |
+| `DOCKY_ADMIN_USERNAME` | Optional. Defaults to `docky`. Use a unique owner name. |
 | `DOCKY_ADMIN_PASSWORD` | A unique random password, at least 20 characters. Generate one with `openssl rand -hex 24`. |
 | `TYPESAFE_API_KEY` | Optional. Enables opt-in Jev requests. Leave unset to use local rules only. |
 
-4. Deploy. If the integration was attached after the first build, redeploy. Open the HTTPS production URL and sign in with username **docky** and your configured password. Docky creates the tables on the first database request. Missing required settings produce a 503 response. See [Git deployment behavior](https://vercel.com/docs/git) before pushing subsequent changes.
+4. Deploy. If the integration was attached after the first build, redeploy. Open the HTTPS production URL and sign in with your configured username (default **docky**) and password. Docky creates the tables on the first database request. Missing required settings produce a 503 response. See [Git deployment behavior](https://vercel.com/docs/git) before pushing subsequent changes.
 
 ## Verify access
 
-Open **Hosted workspace** and check for **Postgres connected**. Use **Favorite fruits → Share → Create link**. Open the complete link including its fragment in a separate private browser window. Save fictional answers, reload, submit and download the copy. In the owner window check **Submissions → Review**. Confirm the owner dashboard requires the owner password in a fresh browser session. Browsers can cache Basic credentials. Use a private window on shared devices and close all its tabs when finished.
+Open **Hosted workspace** and check for **Postgres connected**. Use **Favorite fruits → Share → Create link**. Open the complete link including its fragment in a separate private browser window. Save fictional answers, reload, submit and download the copy. In the owner window check **Submissions → Review**. Confirm the owner dashboard requires the owner password in a fresh browser session. Test **Sign out** before leaving. Changing the owner credentials and redeploying invalidates old sessions on the new deployment. Restrict access to older deployments and never reconnect them to active production data. Read the [security review](../SECURITY.md).
 
 The hosted app uses the deployment’s origin for recipient links. Only the recipient portal under `/fill/` is exempt from Docky’s owner sign-in. Anyone with an active link can read its saved answers and submit once. No email is sent. If Vercel Deployment Protection requires an additional sign-in, recipients must pass that check too. Test with the intended production URL. Do not use a protected preview URL as an invitation to an unauthenticated recipient.
 

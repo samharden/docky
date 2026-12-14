@@ -1,9 +1,8 @@
-import base64
 import io
-import os
 from pathlib import Path
 
 import pytest
+from conftest import login
 from fastapi.testclient import TestClient
 from pypdf import PdfReader
 
@@ -14,17 +13,8 @@ from studio import api, hosted, jev
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "HOME", tmp_path)
     headers = {"X-Docky": "local"}
-    if hosted.HOSTED:
-        assert os.getenv("DOCKY_DISPOSABLE_DB") == "1", (
-            "Use a disposable Postgres database"
-        )
-        headers["Authorization"] = (
-            "Basic "
-            + base64.b64encode(
-                ("docky:" + os.environ["DOCKY_ADMIN_PASSWORD"]).encode()
-            ).decode()
-        )
-    with TestClient(api.app, headers=headers) as c:
+    with TestClient(api.app, headers=headers, base_url="https://testserver") as c:
+        login(c)
         yield c
 
 
@@ -171,7 +161,7 @@ def test_hosted_gate(monkeypatch):
     with TestClient(api.app) as c:
         assert c.get("/").status_code == 503
         monkeypatch.setenv("DOCKY_ADMIN_PASSWORD", "fictional-long-password")
-        for path in ("/", "/api/submissions", "/api/projects", "/api/jev"):
+        for path in ("/api/submissions", "/api/projects", "/api/jev"):
             assert c.get(path).status_code == 401
         assert c.get("/fill/").status_code == 200
         assert c.get("/fill/api/projects").status_code == 404
@@ -215,3 +205,43 @@ def test_mixed_packet_and_hosted_template_approval(client):
     assert fields["Part2_Petitioner printed name"]["/V"] == "Alex Example"
     assert len(fields) == 43
     assert not output["issues"]
+
+
+def test_hosted_login_revocation(monkeypatch, tmp_path):
+    # Exercise cookie policy with the hosted credential provider and an isolated
+    # test store, including environments where Postgres isn't installed.
+    import os
+    import sqlite3
+    from contextlib import contextmanager
+
+    from studio import auth
+
+    @contextmanager
+    def database():
+        con = sqlite3.connect(tmp_path / "sessions.sqlite")
+        try:
+            with con:
+                con.executescript(auth.SCHEMA)
+                yield con
+        finally:
+            con.close()
+
+    monkeypatch.setattr(hosted, "database", database)
+    monkeypatch.setattr(hosted, "HOSTED", True)
+    monkeypatch.setenv("DATABASE_URL", "test-only")
+    monkeypatch.setenv("DOCKY_ADMIN_PASSWORD", "fictional-long-password")
+    monkeypatch.setenv("DOCKY_ADMIN_USERNAME", "owner")
+    with TestClient(
+        api.app, base_url="https://testserver", headers={"X-Docky": "local"}
+    ) as c:
+        assert not c.get("/api/auth/status").json()["setup"]
+        res = c.post(
+            "/api/auth/login",
+            json={"username": "owner", "password": os.environ["DOCKY_ADMIN_PASSWORD"]},
+        )
+        assert res.status_code == 200
+        assert "; secure" in res.headers["set-cookie"].lower()
+        assert c.get("/api/auth/status").json()["signedIn"]
+        monkeypatch.setenv("DOCKY_ADMIN_PASSWORD", "different-long-password")
+        assert c.get("/api/submissions").status_code == 401
+        assert not c.get("/api/auth/status").json()["signedIn"]

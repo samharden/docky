@@ -18,11 +18,13 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ConfigDict, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import hosted, jev, packets, sharing
+from . import auth, hosted, jev, packets, sharing
 from .compat import package
 from .model import (
     FL,
@@ -50,14 +52,51 @@ if not hosted.HOSTED:
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    if hosted.HOSTED:
-        if not request.url.path.startswith("/fill/"):
-            if denied := hosted.authenticate(request):
-                return denied
-        elif len(os.getenv("DOCKY_ADMIN_PASSWORD", "")) < 20 or not os.getenv(
-            "DATABASE_URL"
-        ):
-            return Response(status_code=503)
+    path = request.scope["path"]
+    if not auth.configured():
+        return JSONResponse(
+            {"detail": "Configure the hosted database and owner credentials."},
+            503,
+            headers={"Cache-Control": "no-store"},
+        )
+    if request.method == "POST":
+        if request.headers.get("sec-fetch-site") not in (None, "same-origin", "none"):
+            return Response(status_code=403)
+        origin = request.headers.get("origin")
+        if origin:
+            scheme = "https" if hosted.HOSTED else request.url.scheme
+            if origin != scheme + "://" + request.headers.get("host", ""):
+                return Response(status_code=403)
+    # Only the login shell, static assets and invitation portal are public.
+    # Future studio routes inherit owner authentication by default.
+    public = path.startswith(("/fill/", "/assets/")) or path in {
+        "/",
+        "/index.html",
+        "/mark.svg",
+        "/illustration.svg",
+        "/fill",
+        "/api/auth/status",
+        "/api/auth/login",
+        "/api/auth/touch",
+        "/api/auth/logout",
+    }
+    if not public:
+        if not path.startswith("/api/"):
+            return Response(status_code=404)
+        try:
+            allowed = await run_in_threadpool(auth.valid, db, auth.session_id(request))
+        except HTTPException as exc:
+            return JSONResponse(
+                {"detail": exc.detail},
+                exc.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not allowed:
+            return JSONResponse(
+                {"detail": "Sign in to Docky."},
+                401,
+                headers={"Cache-Control": "no-store"},
+            )
     if request.method != "GET" and request.headers.get("X-Docky") != "local":
         return Response(status_code=403)
     if (
@@ -81,10 +120,19 @@ async def guard(request: Request, call_next):
     response.headers.update(
         {
             "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "X-Frame-Options": "DENY",
+            "Cross-Origin-Resource-Policy": "same-origin",
+            "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
             "Cache-Control": "no-store",
-            "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'",
         }
     )
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'",
+    )
+    if hosted.HOSTED:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     return response
 
 
@@ -100,7 +148,9 @@ def db():
     try:
         with con:
             con.execute("PRAGMA foreign_keys=ON")
-            con.executescript("""
+            con.executescript(
+                auth.SCHEMA
+                + """
             CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT, info TEXT, source BLOB);
             CREATE TABLE IF NOT EXISTS revisions(project TEXT, rev INTEGER, spec TEXT, report TEXT, reviewer TEXT, approved TEXT,
              created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(project,rev));
@@ -111,7 +161,8 @@ def db():
              label TEXT, created REAL, expires REAL, session TEXT, revoked INTEGER DEFAULT 0, submitted REAL, pdf BLOB, issues INTEGER);
             CREATE TABLE IF NOT EXISTS layouts(document TEXT PRIMARY KEY, items TEXT);
             CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY, project TEXT, rev INTEGER, kind TEXT, pdf BLOB);
-            """)
+            """
+            )
             # Legacy projects are the immutable source documents. Reuse each
             # original ID as its workspace and first interview ID so that
             # revisions, output links and bookmarked interviews stay intact.
@@ -152,6 +203,9 @@ def db():
             yield con
     finally:
         con.close()
+
+
+auth.install(app, db, lambda: HOME)
 
 
 def worker(op, data, **kwargs):

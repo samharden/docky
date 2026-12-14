@@ -12,6 +12,7 @@ dependencies = [
     "reportlab>=4.3",
     "pyyaml>=6.0",
     "psycopg[binary]>=3.2,<4",
+    "argon2-cffi>=25.1,<26",
 ]
 
 [dependency-groups]

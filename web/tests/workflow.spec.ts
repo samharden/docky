@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./owner";
 test("upload, detect, repair, interview, review and export", async ({
   page,
 }) => {

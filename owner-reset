@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+umask 077
+exec .venv/bin/python -c 'from studio.auth import reset_local; reset_local()'

@@ -1,3 +1,4 @@
+import { SignOut } from "./OwnerGate";
 import { useEffect, useState, type ReactNode } from "react";
 import {
   Share2,
@@ -345,6 +346,7 @@ function InterviewStudio({
             <Share2 />
             <span>Share</span>
           </button>
+          <SignOut />
           {history && (
             <div className="popover history">
               <b>Revision history</b>

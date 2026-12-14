@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./owner";
 
 // Optional local smoke test. Use only with the blank three-page 680-001 AB form
 // and a disposable DOCKY_HOME. Do not bundle the input with the app.
