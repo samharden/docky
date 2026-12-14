@@ -2,6 +2,12 @@
 
 Docky is a single-owner pilot. Start with fictional answers and trusted blank forms. The hosted library starts empty. Your computer’s projects and Jev key stay on your computer.
 
+## Hosted owner sign-in
+
+Docky skips [local account setup](../README.md#first-local-sign-in) on Vercel. It never creates or reads `owner-setup.code` in hosted mode. Leave your local data directory, setup code and SQLite database on your computer.
+
+Set a unique `DOCKY_ADMIN_PASSWORD` of at least 20 characters for each independent deployment. The username defaults to `docky` unless you set `DOCKY_ADMIN_USERNAME`. **There is no default password.** Deploying a new version with the same settings preserves your sign-in credentials. To recover access, change the password in the project's environment settings and redeploy. The `./owner-reset` command is for local libraries only.
+
 ## Push the repository
 
 If you have the repository open in GitHub Desktop, choose **Publish repository** and select the visibility you want. From the command line, create an empty GitHub repository first, then run the following in the Docky checkout, replacing OWNER and REPO.
@@ -32,7 +38,7 @@ If you received the Git bundle, run `git clone Docky.bundle Docky` and `cd Docky
 
 Open **Hosted workspace** and check for **Postgres connected**. Use **Favorite fruits → Share → Create link**. Open the complete link including its fragment in a separate private browser window. Save fictional answers, reload, submit and download the copy. In the owner window check **Submissions → Review**. Confirm the owner dashboard requires the owner password in a fresh browser session. Test **Sign out** before leaving. Changing the owner credentials and redeploying invalidates old sessions on the new deployment. Restrict access to older deployments and never reconnect them to active production data. Read the [security review](../SECURITY.md).
 
-The hosted app uses the deployment’s origin for recipient links. Only the recipient portal under `/fill/` is exempt from Docky’s owner sign-in. Anyone with an active link can read its saved answers and submit once. No email is sent. If Vercel Deployment Protection requires an additional sign-in, recipients must pass that check too. Test with the intended production URL. Do not use a protected preview URL as an invitation to an unauthenticated recipient.
+The hosted app uses the deployment’s origin for recipient links. Recipients use the full invitation link under `/fill/` and never need your Docky owner credentials. Anyone with an active link can read its saved answers and submit once. No email is sent. If Vercel Deployment Protection requires an additional sign-in, recipients must pass that check too. Test with the intended production URL. Do not use a protected preview URL as an invitation to an unauthenticated recipient.
 
 ## Limits and storage
 

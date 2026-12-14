@@ -15,6 +15,14 @@ This review covered application code, configuration and local functional checks.
 
 Relevant implementation files include [authentication](studio/auth.py), [the API guard and SQLite storage](studio/api.py), [Postgres](studio/hosted.py), [the recipient portal](studio/sharing.py) and [the login screen](web/src/OwnerGate.tsx).
 
+## Setup code lifecycle
+
+On the first local sign-in check, Docky looks for an owner in the active SQLite database. If there is no owner and no pending code file, it generates a code with Python’s `secrets.token_urlsafe(20)` using 20 random bytes. The file is `owner-setup.code` in the data directory. Git and Vercel ignore this file. The Git bundle and source ZIP are built from tracked files.
+
+The pending code has no time limit. Keep it private until account creation. Copying an entire unconfigured data directory can also copy its pending code. To replace a code that may have been exposed, remove only the pending code file and reopen the local studio. After account creation, the owner record in `studio.sqlite` persists across updates. Protect database backups and restrict access to the OS account that can run `./owner-reset`.
+
+See [local setup and recovery](README.md#owner-sign-in) and [hosted credentials](docs/VERCEL.md#hosted-owner-sign-in). Docky has no shared setup code or default password.
+
 ## Changes to complete before real client use
 
 | Priority | Finding and consequence | Change and acceptance check |

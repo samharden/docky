@@ -2,7 +2,7 @@
 
 Turn blank PDFs, scans and photos into reusable interviews. Create a packet, share it through one invitation and review completed documents in the studio. Docky runs locally with SQLite or on Vercel with Postgres. No Docker or API key is required.
 
-[Deploy from GitHub to Vercel](docs/VERCEL.md) · [Security review](SECURITY.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
+[Start locally](#start-locally) · [Owner sign-in](#owner-sign-in) · [Deploy to Vercel](docs/VERCEL.md) · [Security review](SECURITY.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
 
 ![Docky project library](docs/library.png)
 
@@ -23,9 +23,26 @@ Use **Map fields → Edit mapping → Show this question** to select a controlli
 
 ## Owner sign-in
 
-Open Docky after starting the server. On first use, open the one-time code file at `.local/owner-setup.code` inside the project folder or in your configured `DOCKY_HOME`. On macOS, use Finder → Go → Go to Folder to open the hidden directory. Paste the code into Docky, choose a username and a unique password of at least 15 characters. Keep these credentials private. The code is removed after setup. Existing local projects stay in place.
+**Each fresh local library gets its own cryptographically random setup code.** Docky generates it when you first open the studio with a library that has no owner. The GitHub repository, Git bundle and source ZIP contain no setup code or default password.
 
-Use **Sign out** in the top bar when you finish. Sessions expire after 15 minutes of inactivity or eight hours total. Unsaved work may be lost on expiry. Close old tabs when upgrading. To change or recover the local owner login, run `./owner-reset` in the project directory with the same data directory as the server. It prompts privately for a password and revokes previous sessions. Protect your OS account and data folder. Hosted users configure credentials in [Vercel](docs/VERCEL.md).
+### First local sign-in
+
+1. [Start Docky](#start-locally) and open the studio. Wait for **Set up your login** before looking for the file.
+2. Open `.local/owner-setup.code` in the project folder. On macOS, open that folder in Finder and press **Command–Shift–Period** to show hidden files. If you set `DOCKY_HOME`, look for `owner-setup.code` directly in that directory instead.
+3. Paste the code into Docky, choose a username and a unique password of 15–256 characters, then select **Create account**. Docky deletes the code file. Use your username and password for subsequent sign-ins.
+
+### Restarts, updates and recovery
+
+| Situation | What to expect |
+| --- | --- |
+| You refresh or restart before creating the account | Docky reuses the pending code while the file exists. If the file is missing, reopen the studio to generate a new code. |
+| You update or reinstall and keep the same `studio.sqlite` database | Your owner login and projects stay in place. If the library predates owner accounts, complete setup once to keep using its projects. |
+| You clone the repository into another folder with an empty data directory | The new library starts empty and generates its own code. Two copies pointed at the same `DOCKY_HOME` share the same library and owner. |
+| You forgot your local password | Run `./owner-reset` in the project directory using the same `DOCKY_HOME` as the server. This resets the owner login and revokes existing sessions. Keep the database intact. |
+
+Protect your OS account and data directory. Use **Sign out** in the top bar when you finish. Sessions expire after 15 minutes of inactivity or eight hours total. Unsaved work may be lost on expiry. Close old tabs when upgrading.
+
+**On Vercel**, sign in with the [hosted owner credentials](docs/VERCEL.md#hosted-owner-sign-in). Hosted deployments skip the local setup code.
 
 Recipients use the original invitation URL. Never give a recipient your owner password or setup code. Read the [security review](SECURITY.md) before considering client information.
 
