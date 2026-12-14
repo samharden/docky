@@ -1,11 +1,15 @@
 """Offline diagnostics with a real sample render and no persisted answers."""
 
 from .api import ROOT, health, worker
+from .crypto import CryptoError
 from .model import FL, propose
 
 
 def main():
-    print(health())
+    try:
+        print(health())
+    except CryptoError as exc:
+        print({"storage": False, "encryption_status": exc.public_message})
     source = (ROOT / "fixtures/12.915.pdf").read_bytes()
     info = worker("inspect", source)
     if info["hash"] != FL or info["pages"] != [0, 0, 17, 26]:

@@ -159,6 +159,14 @@ def sign_in(db, home, username, password, code):
                     "INSERT INTO owner_account VALUES(1,?,?)",
                     (username, HASHER.hash(password)),
                 )
+                # Explicitly provision a fresh encrypted library on first local setup
+                # when no library metadata exists yet; otherwise verify existing library.
+                from . import storage
+
+                if con.execute("SELECT 1 FROM library_meta WHERE id=1").fetchone():
+                    storage.open_library(con, home=home, hosted_mode=False)
+                else:
+                    storage.provision_new_library(con, home=home, hosted_mode=False)
                 (home / SETUP_FILE).unlink()
         if not correct:
             con.execute("INSERT INTO owner_failures VALUES(?)", (now,))

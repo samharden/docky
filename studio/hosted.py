@@ -37,24 +37,12 @@ class Connection:
             # Serialize multi-statement mutations even across function instances.
             sql = "SELECT pg_advisory_xact_lock(18356242)"
         elif sql.startswith("INSERT OR REPLACE INTO layouts"):
-            sql = "INSERT INTO layouts VALUES(?,?) ON CONFLICT(document) DO UPDATE SET items=excluded.items"
+            sql = (
+                "INSERT INTO layouts(document,items,item_count) VALUES(?,?,?) "
+                "ON CONFLICT(document) DO UPDATE SET items=excluded.items, "
+                "item_count=excluded.item_count"
+            )
         sql = sql.replace("? IS NULL", "?::integer IS NULL").replace("?", "%s")
-        sql = sql.replace(
-            "json_array_length(l.items)", "json_array_length(l.items::json)"
-        )
-        for key in ("pages", "fields", "parts"):
-            sql = sql.replace(
-                f"json_array_length(p.info,'$.{key}')",
-                f"json_array_length(p.info::json->'{key}')",
-            )
-        for key in ("hash", "flatSource"):
-            sql = sql.replace(
-                f"json_extract(p.info,'$.{key}')", f"(p.info::json->>'{key}')"
-            )
-        sql = sql.replace(
-            "json_extract(p.info,'$.fields[0].name')",
-            "(p.info::json#>>'{fields,0,name}')",
-        )
         import psycopg
 
         try:
@@ -63,9 +51,15 @@ class Connection:
             raise sqlite3.IntegrityError from exc
 
 
+def reset_initialized():
+    """Reset schema initialization cache (used by maintenance tools and tests)."""
+    global _initialized
+    with _lock:
+        _initialized = False
+
+
 def initialize(conn):
-    from .auth import SCHEMA
-    from .sharing import COLUMNS
+    from .storage import ensure_postgres_schema
 
     global _initialized
     with _lock:
@@ -73,30 +67,7 @@ def initialize(conn):
             return
         with conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(18356241)")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY,name TEXT,info TEXT,source BYTEA,rowid BIGSERIAL);
-                CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,rowid BIGSERIAL);
-                CREATE TABLE IF NOT EXISTS interviews(id TEXT PRIMARY KEY,workspace TEXT NOT NULL REFERENCES workspaces(id),
-                    document TEXT NOT NULL REFERENCES projects(id),name TEXT NOT NULL,rowid BIGSERIAL);
-                CREATE UNIQUE INDEX IF NOT EXISTS interview_name_unique ON interviews(document,lower(name));
-                CREATE INDEX IF NOT EXISTS interviews_workspace ON interviews(workspace);
-                CREATE TABLE IF NOT EXISTS revisions(project TEXT,rev INTEGER,spec TEXT,report TEXT,reviewer TEXT,approved TEXT,
-                    created TEXT DEFAULT (CURRENT_TIMESTAMP::text),PRIMARY KEY(project,rev));
-                CREATE TABLE IF NOT EXISTS suites(project TEXT,rev INTEGER,cases TEXT,PRIMARY KEY(project,rev));
-                CREATE TABLE IF NOT EXISTS jev_usage(document TEXT,batch TEXT,tokens INTEGER NOT NULL,suggestions TEXT,UNIQUE(document,batch));
-                CREATE TABLE IF NOT EXISTS layouts(document TEXT PRIMARY KEY,items TEXT);
-                CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY,project TEXT,rev INTEGER,kind TEXT,pdf BYTEA);
-                CREATE TABLE IF NOT EXISTS invitations(id TEXT PRIMARY KEY,interview TEXT,rev INTEGER,digest TEXT UNIQUE,
-                    label TEXT,created DOUBLE PRECISION,expires DOUBLE PRECISION,session TEXT,revoked INTEGER DEFAULT 0,
-                    submitted DOUBLE PRECISION,pdf BYTEA,issues INTEGER,submitter TEXT);
-                CREATE INDEX IF NOT EXISTS submissions_by_time ON invitations(submitted DESC) WHERE submitted IS NOT NULL;
-            """)
-            conn.execute(SCHEMA)
-            for col in COLUMNS:
-                conn.execute(
-                    "ALTER TABLE invitations ADD COLUMN IF NOT EXISTS "
-                    + col.replace("BLOB", "BYTEA")
-                )
+            ensure_postgres_schema(conn)
         _initialized = True
 
 

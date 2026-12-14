@@ -19,10 +19,11 @@ from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import Field, ValidationError
 
-from . import hosted
+from . import hosted, storage
+from .crypto import CryptoError
 from .model import Spec, Strict, multiline_questions, resolve, visible_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -109,25 +110,87 @@ def validated(spec, info, answers, partial=False):
     return values
 
 
-def submitted(con, lid, version=None):
-    item = con.execute(
-        "SELECT * FROM invitations WHERE id=? AND submitted IS NOT NULL", (lid,)
+def submitted(
+    con,
+    lid,
+    version=None,
+    *,
+    crypto=None,
+    include_answers=False,
+    include_feedback=False,
+):
+    cols = [
+        "id",
+        "interview",
+        "rev",
+        "review",
+        "version",
+        "issues",
+        "parent",
+        "(corrected_pdf IS NOT NULL) AS has_corrected_pdf",
+    ]
+    if include_answers:
+        cols.extend(["answers", "corrected_answers"])
+    if include_feedback:
+        cols.append("feedback")
+    row = con.execute(
+        f"SELECT {', '.join(cols)} FROM invitations WHERE id=? AND submitted IS NOT NULL",
+        (lid,),
     ).fetchone()
-    if not item:
+    if not row:
         raise HTTPException(404, "Submission not found.")
     if version is not None and (
-        item["version"] != version or item["review"] in ("Approved", "Revised")
+        row["version"] != version or row["review"] in ("Approved", "Revised")
     ):
         raise HTTPException(
             409, "This review changed or is locked. Reopen it to check its status."
         )
+    item = dict(row)
+    if include_answers:
+        assert crypto is not None
+        item["answers"] = crypto.decrypt_json_str(
+            storage.ctx_invitation(
+                crypto.library_id, item["id"], item["interview"], item["rev"], "answers"
+            ),
+            item["answers"],
+        )
+        item["corrected_answers"] = crypto.decrypt_json_str(
+            storage.ctx_invitation(
+                crypto.library_id,
+                item["id"],
+                item["interview"],
+                item["rev"],
+                "corrected_answers",
+            ),
+            item["corrected_answers"],
+        )
+    if include_feedback:
+        assert crypto is not None
+        item["feedback"] = crypto.decrypt_text(
+            storage.ctx_invitation(
+                crypto.library_id,
+                item["id"],
+                item["interview"],
+                item["rev"],
+                "feedback",
+            ),
+            item["feedback"],
+        )
     return item
 
 
-def recipient(db, get, worker, session):
+def recipient(db, get, worker, session, crypto_for):
     portal = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
     )
+
+    @portal.exception_handler(CryptoError)
+    async def crypto_error_handler(request: Request, exc: CryptoError):
+        return JSONResponse(
+            {"detail": exc.public_message},
+            exc.status_code,
+            headers={"Cache-Control": "no-store"},
+        )
 
     @portal.middleware("http")
     async def headers(request, call_next):
@@ -184,9 +247,48 @@ def recipient(db, get, worker, session):
         return await run_in_threadpool(handle, action, digest, body)
 
     def handle(action, digest, body):
+        need_source = action in ("preview", "submit")
         with db() as con:
             link = lookup(con, digest)
-            row = get(con, link["interview"], link["rev"])
+            crypto = crypto_for(con)
+            row = get(
+                con,
+                link["interview"],
+                link["rev"],
+                crypto=crypto,
+                include_source=need_source,
+                include_info=True,
+                include_spec=True,
+                include_names=(action == "open"),
+            )
+            draft_obj = (
+                crypto.decrypt_json(
+                    storage.ctx_invitation(
+                        crypto.library_id,
+                        link["id"],
+                        link["interview"],
+                        link["rev"],
+                        "draft",
+                    ),
+                    link["draft"],
+                )
+                if action == "open" and link["draft"] is not None
+                else None
+            )
+            feedback_text = (
+                crypto.decrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id,
+                        link["id"],
+                        link["interview"],
+                        link["rev"],
+                        "feedback",
+                    ),
+                    link["feedback"],
+                )
+                if action == "open" and link["feedback"] is not None
+                else None
+            )
         spec = Spec.model_validate_json(row["spec"])
         info = json.loads(row["info"])
         if spec.blockers(info):
@@ -198,11 +300,11 @@ def recipient(db, get, worker, session):
                 "expires": link["expires"],
                 "questions": questions(spec, info),
                 **(
-                    {"draft": json.loads(link["draft"]), "draft_rev": link["draft_rev"]}
-                    if link["draft"]
+                    {"draft": draft_obj, "draft_rev": link["draft_rev"]}
+                    if draft_obj is not None
                     else {}
                 ),
-                **({"feedback": link["feedback"]} if link["feedback"] else {}),
+                **({"feedback": feedback_text} if feedback_text else {}),
             }
         if action == "submit" and not body.submitter:
             raise HTTPException(422, "Enter your name before submitting.")
@@ -214,9 +316,20 @@ def recipient(db, get, worker, session):
                 con.execute("BEGIN IMMEDIATE")
                 fresh = lookup(con, digest)
                 check_draft(fresh, body)
+                crypto = crypto_for(con)
+                enc_draft = crypto.encrypt_json(
+                    storage.ctx_invitation(
+                        crypto.library_id,
+                        fresh["id"],
+                        fresh["interview"],
+                        fresh["rev"],
+                        "draft",
+                    ),
+                    body.answers,
+                )
                 con.execute(
                     "UPDATE invitations SET draft=?,draft_rev=draft_rev+1 WHERE id=?",
-                    (json.dumps(body.answers), fresh["id"]),
+                    (enc_draft, fresh["id"]),
                 )
             return {"draft_rev": body.draft_rev + 1}
         if not any(values.values()) and not any(
@@ -247,25 +360,57 @@ def recipient(db, get, worker, session):
             render_slots.release()
         with db() as con:
             con.execute("BEGIN IMMEDIATE")
-            check_draft(lookup(con, digest), body)
+            fresh = lookup(con, digest)
+            check_draft(fresh, body)
             if action == "preview":
                 return {"png": result["png"], "overflow": bool(result.get("overflow"))}
+            crypto = crypto_for(con)
             pdf = base64.b64decode(result["pdf"])
+            enc_submitter = crypto.encrypt_text(
+                storage.ctx_invitation(
+                    crypto.library_id,
+                    fresh["id"],
+                    fresh["interview"],
+                    fresh["rev"],
+                    "submitter",
+                ),
+                body.submitter,
+            )
+            enc_pdf = crypto.encrypt_bytes(
+                storage.ctx_invitation(
+                    crypto.library_id,
+                    fresh["id"],
+                    fresh["interview"],
+                    fresh["rev"],
+                    "pdf",
+                ),
+                pdf,
+            )
+            enc_answers = crypto.encrypt_json(
+                storage.ctx_invitation(
+                    crypto.library_id,
+                    fresh["id"],
+                    fresh["interview"],
+                    fresh["rev"],
+                    "answers",
+                ),
+                body.answers,
+            )
             con.execute(
                 "UPDATE invitations SET submitted=?,submitter=?,pdf=?,issues=?,answers=?,draft=NULL,digest=NULL WHERE id=?",
                 (
                     time.time(),
-                    body.submitter,
-                    pdf,
+                    enc_submitter,
+                    enc_pdf,
                     len(result["issues"]),
-                    json.dumps(body.answers),
-                    link["id"],
+                    enc_answers,
+                    fresh["id"],
                 ),
             )
-            if link["parent"]:
+            if fresh["parent"]:
                 con.execute(
                     "UPDATE invitations SET review='Revised',version=version+1 WHERE id=?",
-                    (link["parent"],),
+                    (fresh["parent"],),
                 )
         # Return exactly the saved document in the successful submit response.
         # No reusable download token or access to the owner's routes is needed.
@@ -326,7 +471,7 @@ class Gateway:
         self.process = self.server = self.temp = None
         self.session = ""
 
-    def start(self, db, get, worker):
+    def start(self, db, get, worker, crypto_for):
         if self.running():
             return
         binary = executable()
@@ -337,7 +482,7 @@ class Gateway:
             )
         self.close()
         self.session = uuid4().hex
-        portal = recipient(db, get, worker, self.session)
+        portal = recipient(db, get, worker, self.session, crypto_for)
         sock = socket.socket()
         try:
             sock.bind(("127.0.0.1", 0))
@@ -419,35 +564,79 @@ class Gateway:
                     return
 
 
-def install(app, db, get, current, worker):
+def install(app, db, get, current, worker, crypto_for):
     gateway = Gateway()
     atexit.register(gateway.close)
-    app.mount("/fill", recipient(db, get, worker, "local"))
+    app.mount("/fill", recipient(db, get, worker, "local", crypto_for))
     base = "/api/projects/{pid}/links"
 
     @app.get("/api/submissions")
     def submissions():
         with db() as con:
+            crypto = crypto_for(con)
             rows = con.execute("""
                 SELECT s.id,s.interview,s.rev,s.submitted,s.submitter,s.label,s.issues,s.review,s.parent,
                        w.id AS workspace,w.name AS project,i.name AS "interviewName",
-                       p.name AS "documentName"
+                       i.document AS document,p.name AS "documentName"
                 FROM invitations s
                 JOIN interviews i ON i.id=s.interview
                 JOIN workspaces w ON w.id=i.workspace
                 JOIN projects p ON p.id=i.document
                 WHERE s.submitted IS NOT NULL AND s.pdf IS NOT NULL
                 ORDER BY s.submitted DESC,s.id DESC
-            """)
-            return [dict(row) for row in rows]
+            """).fetchall()
+            result = []
+            for row in rows:
+                d = dict(row)
+                doc_id = d.pop("document")
+                d["submitter"] = crypto.decrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id, d["id"], d["interview"], d["rev"], "submitter"
+                    ),
+                    d["submitter"],
+                )
+                d["label"] = crypto.decrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id, d["id"], d["interview"], d["rev"], "label"
+                    ),
+                    d["label"],
+                )
+                d["project"] = crypto.decrypt_text(
+                    storage.ctx_workspace(crypto.library_id, d["workspace"]),
+                    d["project"],
+                )
+                d["interviewName"] = crypto.decrypt_text(
+                    storage.ctx_interview(
+                        crypto.library_id, d["interview"], d["workspace"], doc_id
+                    ),
+                    d["interviewName"],
+                )
+                d["documentName"] = crypto.decrypt_text(
+                    storage.ctx_project(crypto.library_id, doc_id, "name"),
+                    d["documentName"],
+                )
+                result.append(d)
+            return result
 
     review = "/api/submissions/{lid}"
 
     @app.get(review)
     def details(lid: str):
         with db() as con:
-            item = submitted(con, lid)
-            row = get(con, item["interview"], item["rev"])
+            crypto = crypto_for(con)
+            item = submitted(
+                con, lid, crypto=crypto, include_answers=True, include_feedback=True
+            )
+            row = get(
+                con,
+                item["interview"],
+                item["rev"],
+                crypto=crypto,
+                include_source=False,
+                include_info=True,
+                include_spec=True,
+                include_names=False,
+            )
         spec = Spec.model_validate_json(row["spec"])
         info = json.loads(row["info"])
         return {
@@ -456,7 +645,7 @@ def install(app, db, get, current, worker):
             "answers": json.loads(
                 item["corrected_answers"] or item["answers"] or "null"
             ),
-            "corrected": bool(item["corrected_pdf"]),
+            "corrected": bool(item["has_corrected_pdf"]),
             "review": item["review"],
             "version": item["version"],
             "parts": info.get("parts", []),
@@ -469,8 +658,28 @@ def install(app, db, get, current, worker):
         if decision not in ("correct", "approve"):
             raise HTTPException(404)
         with db() as con:
-            item = submitted(con, lid, body.version)
-            row = get(con, item["interview"], item["rev"])
+            crypto = crypto_for(con)
+            item = submitted(
+                con,
+                lid,
+                body.version,
+                crypto=crypto,
+                include_answers=(decision == "correct"),
+            )
+            row = (
+                get(
+                    con,
+                    item["interview"],
+                    item["rev"],
+                    crypto=crypto,
+                    include_source=True,
+                    include_info=True,
+                    include_spec=True,
+                    include_names=False,
+                )
+                if decision == "correct"
+                else None
+            )
         if decision == "correct":
             if not item["answers"]:
                 raise HTTPException(409, "Older submissions only contain a PDF.")
@@ -486,14 +695,35 @@ def install(app, db, get, current, worker):
             )
         with db() as con:
             con.execute("BEGIN IMMEDIATE")
-            submitted(con, lid, body.version)
+            fresh = submitted(con, lid, body.version)
             cancel_request(con, lid)
             if decision == "correct":
+                crypto = crypto_for(con)
+                enc_pdf = crypto.encrypt_bytes(
+                    storage.ctx_invitation(
+                        crypto.library_id,
+                        lid,
+                        fresh["interview"],
+                        fresh["rev"],
+                        "corrected_pdf",
+                    ),
+                    base64.b64decode(result["pdf"]),
+                )
+                enc_answers = crypto.encrypt_json(
+                    storage.ctx_invitation(
+                        crypto.library_id,
+                        lid,
+                        fresh["interview"],
+                        fresh["rev"],
+                        "corrected_answers",
+                    ),
+                    body.answers,
+                )
                 con.execute(
                     "UPDATE invitations SET review='Corrected',corrected_pdf=?,corrected_answers=?,issues=?,version=version+1 WHERE id=?",
                     (
-                        base64.b64decode(result["pdf"]),
-                        json.dumps(body.answers),
+                        enc_pdf,
+                        enc_answers,
                         len(result["issues"]),
                         lid,
                     ),
@@ -514,20 +744,44 @@ def install(app, db, get, current, worker):
     @app.get(base)
     def links(pid: str):
         with db() as con:
-            get(con, pid)
+            crypto = crypto_for(con)
+            get(
+                con,
+                pid,
+                crypto=crypto,
+                include_info=False,
+                include_spec=False,
+                include_names=False,
+            )
             con.execute(
                 "UPDATE invitations SET draft=NULL,digest=NULL WHERE interview=? AND expires<=? AND submitted IS NULL AND digest IS NOT NULL",
                 (pid, time.time()),
             )
             rows = con.execute(
-                """SELECT id,label,rev,created,expires,session,revoked,submitted,issues,submitter
+                """SELECT id,interview,label,rev,created,expires,session,revoked,submitted,issues,submitter
                 FROM invitations WHERE interview=? ORDER BY created DESC""",
                 (pid,),
             ).fetchall()
+            decrypted = []
+            for r in rows:
+                d = dict(r)
+                interview_id = d.pop("interview")
+                d["label"] = crypto.decrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id, d["id"], interview_id, d["rev"], "label"
+                    ),
+                    d["label"],
+                )
+                d["submitter"] = crypto.decrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id, d["id"], interview_id, d["rev"], "submitter"
+                    ),
+                    d["submitter"],
+                )
+                decrypted.append(d)
         active = gateway.running()
         result = []
-        for r in rows:
-            d = dict(r)
+        for d in decrypted:
             source = d.pop("session")
             d["public"] = source != "local"
             d["status"] = (
@@ -554,10 +808,29 @@ def install(app, db, get, current, worker):
         if hosted.HOSTED and body.public:
             raise HTTPException(409, "Use this site’s recipient links.")
         with db() as con:
+            crypto = crypto_for(con)
             row = (
-                get(con, pid, body.revision)
+                get(
+                    con,
+                    pid,
+                    body.revision,
+                    crypto=crypto,
+                    include_source=False,
+                    include_info=True,
+                    include_spec=True,
+                    include_names=False,
+                )
                 if body.parent
-                else current(con, pid, body.revision)
+                else current(
+                    con,
+                    pid,
+                    body.revision,
+                    crypto=crypto,
+                    include_source=False,
+                    include_info=True,
+                    include_spec=True,
+                    include_names=False,
+                )
             )
             if body.parent:
                 parent = submitted(con, body.parent, body.version)
@@ -575,7 +848,7 @@ def install(app, db, get, current, worker):
         with gateway.lock:
             starting = body.public and not gateway.running()
             if body.public:
-                gateway.start(db, get, worker)
+                gateway.start(db, get, worker, crypto_for)
             token = secrets.token_urlsafe(32)
             now = time.time()
             session = gateway.session if body.public else "local"
@@ -583,32 +856,69 @@ def install(app, db, get, current, worker):
                 Thread(target=gateway.expire, args=(db, session), daemon=True).start()
             with db() as con:
                 con.execute("BEGIN IMMEDIATE")
-                draft = None
+                crypto = crypto_for(con)
+                new_id = uuid4().hex
+                enc_draft = None
                 if body.parent:
-                    parent = submitted(con, body.parent, body.version)
-                    draft = parent["corrected_answers"] or parent["answers"]
+                    # Decrypt from parent record context and re-encrypt under the new
+                    # invitation's context — never copy ciphertext between records.
+                    parent = submitted(
+                        con, body.parent, body.version, crypto=crypto, include_answers=True
+                    )
+                    plain_draft = parent["corrected_answers"] or parent["answers"]
+                    if plain_draft is not None:
+                        enc_draft = crypto.encrypt_json_str(
+                            storage.ctx_invitation(
+                                crypto.library_id, new_id, pid, body.revision, "draft"
+                            ),
+                            plain_draft,
+                        )
                     cancel_request(con, body.parent)
                     con.execute(
                         "UPDATE invitations SET review='Changes requested',version=version+1 WHERE id=?",
                         (body.parent,),
                     )
                 else:
-                    current(con, pid, body.revision)
+                    current(
+                        con,
+                        pid,
+                        body.revision,
+                        crypto=crypto,
+                        include_info=False,
+                        include_spec=False,
+                        include_names=False,
+                    )
+                enc_label = crypto.encrypt_text(
+                    storage.ctx_invitation(
+                        crypto.library_id, new_id, pid, body.revision, "label"
+                    ),
+                    body.label,
+                )
+                enc_feedback = (
+                    crypto.encrypt_text(
+                        storage.ctx_invitation(
+                            crypto.library_id, new_id, pid, body.revision, "feedback"
+                        ),
+                        body.feedback,
+                    )
+                    if body.parent
+                    else None
+                )
                 con.execute(
                     """INSERT INTO invitations(id,interview,rev,digest,label,created,expires,session,parent,feedback,draft)
                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        uuid4().hex,
+                        new_id,
                         pid,
                         body.revision,
                         hashlib.sha256(token.encode()).hexdigest(),
-                        body.label,
+                        enc_label,
                         now,
                         now + body.hours * 3600,
                         session,
                         body.parent or None,
-                        body.feedback if body.parent else None,
-                        draft,
+                        enc_feedback,
+                        enc_draft,
                     ),
                 )
             return {"url": (gateway.url if body.public else "/fill") + "/#" + token}
@@ -632,16 +942,37 @@ def install(app, db, get, current, worker):
         part: int | None = None,
     ):
         with db() as con:
+            crypto = crypto_for(con)
             item = con.execute(
-                "SELECT pdf,corrected_pdf,rev FROM invitations WHERE id=? AND interview=? AND submitted IS NOT NULL",
+                "SELECT id,interview,rev,pdf,corrected_pdf FROM invitations WHERE id=? AND interview=? AND submitted IS NOT NULL",
                 (lid, pid),
             ).fetchone()
-        if not item:
-            raise HTTPException(404)
-        data = item["pdf"] if original else item["corrected_pdf"] or item["pdf"]
+            if not item:
+                raise HTTPException(404)
+            use_corrected = (not original) and (item["corrected_pdf"] is not None)
+            field = "corrected_pdf" if use_corrected else "pdf"
+            data = crypto.decrypt_bytes(
+                storage.ctx_invitation(
+                    crypto.library_id, item["id"], item["interview"], item["rev"], field
+                ),
+                item[field],
+            )
+            if data is None:
+                raise HTTPException(404)
+            parts = None
+            if part is not None:
+                info_row = get(
+                    con,
+                    pid,
+                    item["rev"],
+                    crypto=crypto,
+                    include_source=False,
+                    include_info=True,
+                    include_spec=False,
+                    include_names=False,
+                )
+                parts = json.loads(info_row["info"]).get("parts", [])
         if part is not None:
-            with db() as con:
-                parts = json.loads(get(con, pid, item["rev"])["info"]).get("parts", [])
             if not 1 <= part <= len(parts):
                 raise HTTPException(404)
             data = base64.b64decode(worker("part", data, **parts[part - 1])["pdf"])

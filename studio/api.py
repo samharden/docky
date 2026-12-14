@@ -24,8 +24,9 @@ from pydantic import ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, hosted, jev, packets, sharing
+from . import auth, hosted, jev, keystore, packets, sharing, storage
 from .compat import package
+from .crypto import CryptoError, KeyMismatchError
 from .model import (
     FL,
     FRUIT,
@@ -47,6 +48,15 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 if not hosted.HOSTED:
     app.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
+    )
+
+
+@app.exception_handler(CryptoError)
+async def crypto_error_handler(request: Request, exc: CryptoError):
+    return JSONResponse(
+        {"detail": exc.public_message},
+        exc.status_code,
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -91,6 +101,12 @@ async def guard(request: Request, call_next):
                 exc.status_code,
                 headers={"Cache-Control": "no-store"},
             )
+        except CryptoError as exc:
+            return JSONResponse(
+                {"detail": exc.public_message},
+                exc.status_code,
+                headers={"Cache-Control": "no-store"},
+            )
         if not allowed:
             return JSONResponse(
                 {"detail": "Sign in to Docky."},
@@ -116,7 +132,14 @@ async def guard(request: Request, call_next):
             status_code=413,
             media_type="application/json",
         )
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except CryptoError as exc:
+        response = JSONResponse(
+            {"detail": exc.public_message},
+            exc.status_code,
+            headers={"Cache-Control": "no-store"},
+        )
     response.headers.update(
         {
             "X-Content-Type-Options": "nosniff",
@@ -142,67 +165,25 @@ def db():
         with hosted.database() as con:
             yield con
         return
+    db_path = HOME / "studio.sqlite"
+    if not db_path.exists() and keystore.trust_file_path(HOME).exists():
+        raise KeyMismatchError(
+            "Encrypted library database is missing while local key configuration exists. "
+            "Restore your database backup or check DOCKY_HOME."
+        )
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    con = sqlite3.connect(HOME / "studio.sqlite")
+    con = sqlite3.connect(db_path)
     con.row_factory = sqlite3.Row
     try:
         with con:
-            con.execute("PRAGMA foreign_keys=ON")
-            con.executescript(
-                auth.SCHEMA
-                + """
-            CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT, info TEXT, source BLOB);
-            CREATE TABLE IF NOT EXISTS revisions(project TEXT, rev INTEGER, spec TEXT, report TEXT, reviewer TEXT, approved TEXT,
-             created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(project,rev));
-            CREATE TABLE IF NOT EXISTS suites(project TEXT, rev INTEGER, cases TEXT, PRIMARY KEY(project,rev));
-            CREATE TABLE IF NOT EXISTS jev_usage(document TEXT, batch TEXT, tokens INTEGER NOT NULL,
-             suggestions TEXT, UNIQUE(document,batch));
-            CREATE TABLE IF NOT EXISTS invitations(id TEXT PRIMARY KEY, interview TEXT,rev INTEGER,digest TEXT UNIQUE,
-             label TEXT, created REAL, expires REAL, session TEXT, revoked INTEGER DEFAULT 0, submitted REAL, pdf BLOB, issues INTEGER);
-            CREATE TABLE IF NOT EXISTS layouts(document TEXT PRIMARY KEY, items TEXT);
-            CREATE TABLE IF NOT EXISTS outputs(id TEXT PRIMARY KEY, project TEXT, rev INTEGER, kind TEXT, pdf BLOB);
-            """
-            )
-            # Legacy projects are the immutable source documents. Reuse each
-            # original ID as its workspace and first interview ID so that
-            # revisions, output links and bookmarked interviews stay intact.
-            if con.execute("PRAGMA user_version").fetchone()[0] < 1:
-                con.executescript("""
-                BEGIN IMMEDIATE;
-                CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS interviews(
-                  id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
-                  document TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
-                  UNIQUE(document, name COLLATE NOCASE));
-                CREATE INDEX IF NOT EXISTS interviews_workspace ON interviews(workspace);
-                INSERT OR IGNORE INTO workspaces SELECT p.id,p.name FROM projects p
-                  WHERE NOT EXISTS (SELECT 1 FROM interviews i WHERE i.document=p.id);
-                INSERT OR IGNORE INTO interviews SELECT id,id,id,'Main interview' FROM projects;
-                PRAGMA user_version=1;
-                COMMIT;
-                """)
-            if con.execute("PRAGMA user_version").fetchone()[0] < 2:
-                con.execute("BEGIN IMMEDIATE")
-                if con.execute("PRAGMA user_version").fetchone()[0] < 2:
-                    con.execute("ALTER TABLE invitations ADD COLUMN submitter TEXT")
-                    con.execute(
-                        "CREATE INDEX submissions_by_time ON invitations(submitted DESC) WHERE submitted IS NOT NULL"
-                    )
-                    con.execute("PRAGMA user_version=2")
-                con.commit()
-            if con.execute("PRAGMA user_version").fetchone()[0] < 3:
-                con.execute("BEGIN IMMEDIATE")
-                existing = {
-                    r["name"] for r in con.execute("PRAGMA table_info(invitations)")
-                }
-                for column in sharing.COLUMNS:
-                    if column.split()[0] not in existing:
-                        con.execute("ALTER TABLE invitations ADD COLUMN " + column)
-                con.execute("PRAGMA user_version=3")
-                con.commit()
+            storage.ensure_sqlite_schema(con, HOME)
             yield con
     finally:
         con.close()
+
+
+def crypto_for(con):
+    return storage.open_library(con, home=HOME, hosted_mode=hosted.HOSTED)
 
 
 auth.install(app, db, lambda: HOME)
@@ -248,29 +229,106 @@ def worker(op, data, **kwargs):
     return value
 
 
-def get(con, pid, rev=None):
-    row = con.execute(
-        """SELECT i.id,i.workspace,i.document,i.name AS interview_name,
-                 w.name,p.name AS document_name,p.info,p.source,r.*
+def get(
+    con,
+    pid,
+    rev=None,
+    *,
+    crypto=None,
+    include_source=False,
+    include_info=True,
+    include_spec=True,
+    include_report=False,
+    include_reviewer=False,
+    include_names=True,
+):
+    active = crypto or crypto_for(con)
+    cols = [
+        "i.id",
+        "i.workspace",
+        "i.document",
+        "r.project",
+        "r.rev",
+        "r.approved",
+        "r.created",
+        "p.page_count",
+        "p.field_count",
+        "p.part_count",
+    ]
+    if include_names:
+        cols.extend(
+            ["i.name AS interview_name", "w.name", "p.name AS document_name"]
+        )
+    if include_info:
+        cols.append("p.info")
+    if include_source:
+        cols.append("p.source")
+    if include_spec:
+        cols.append("r.spec")
+    if include_report:
+        cols.append("r.report")
+    if include_reviewer:
+        cols.append("r.reviewer")
+    raw = con.execute(
+        f"""SELECT {", ".join(cols)}
                  FROM interviews i JOIN projects p ON p.id=i.document
                  JOIN workspaces w ON w.id=i.workspace JOIN revisions r ON r.project=i.id
                  WHERE i.id=? AND (? IS NULL OR rev=?) ORDER BY rev DESC LIMIT 1""",
         (pid, rev, rev),
     ).fetchone()
-    if not row:
+    if not raw:
         raise HTTPException(404, "Project or revision not found.")
+    row = dict(raw)
+    lib = active.library_id
+    if include_names:
+        row["interview_name"] = active.decrypt_text(
+            storage.ctx_interview(lib, row["id"], row["workspace"], row["document"]),
+            row["interview_name"],
+        )
+        row["name"] = active.decrypt_text(
+            storage.ctx_workspace(lib, row["workspace"]), row["name"]
+        )
+        row["document_name"] = active.decrypt_text(
+            storage.ctx_project(lib, row["document"], "name"), row["document_name"]
+        )
+    if include_info:
+        row["info"] = active.decrypt_json_str(
+            storage.ctx_project(lib, row["document"], "info"), row["info"]
+        )
+    if include_source:
+        row["source"] = active.decrypt_bytes(
+            storage.ctx_project(lib, row["document"], "source"), row["source"]
+        )
+    if include_spec:
+        row["spec"] = active.decrypt_json_str(
+            storage.ctx_revision(lib, row["id"], row["rev"], "spec"), row["spec"]
+        )
+    if include_report:
+        row["report"] = active.decrypt_json_str(
+            storage.ctx_revision(lib, row["id"], row["rev"], "report"), row["report"]
+        )
+    if include_reviewer:
+        row["reviewer"] = active.decrypt_text(
+            storage.ctx_revision(lib, row["id"], row["rev"], "reviewer"),
+            row["reviewer"],
+        )
     return row
 
 
-def custom_suite(con, row):
+def custom_suite(con, row, crypto=None):
+    active = crypto or crypto_for(con)
     match = con.execute(
-        "SELECT cases FROM suites WHERE project=? AND rev<=? ORDER BY rev DESC LIMIT 1",
+        "SELECT rev, cases FROM suites WHERE project=? AND rev<=? ORDER BY rev DESC LIMIT 1",
         (row["id"], row["rev"]),
     ).fetchone()
-    return json.loads(match["cases"]) if match else []
+    if not match:
+        return []
+    return active.decrypt_json(
+        storage.ctx_suite(active.library_id, row["id"], match["rev"]), match["cases"]
+    )
 
 
-def placement_source(con, row, info):
+def placement_source(con, row, info, crypto=None):
     """Older copies lack lineage. Match their saved placements within this project only."""
     if source := info.get("flatSource"):
         return source
@@ -300,29 +358,58 @@ def placement_source(con, row, info):
             )
         )
 
+    active = crypto or crypto_for(con)
     sources = {}
     for candidate in con.execute(
         """
-        SELECT i.id,l.items,json_extract(p.info,'$.hash') AS hash FROM layouts l
+        SELECT i.id, l.document, l.items, p.info FROM layouts l
         JOIN interviews i ON i.document=l.document JOIN projects p ON p.id=i.document
-        WHERE i.workspace=? AND json_array_length(l.items)=?
-        AND json_array_length(p.info,'$.fields')=0 AND json_array_length(p.info,'$.pages')=?""",
+        WHERE i.workspace=? AND l.item_count=?
+        AND p.field_count=0 AND p.page_count=?""",
         (row["workspace"], len(fields), len(info["pages"])),
-    ):
-        ordered = sorted(json.loads(candidate["items"]), key=placement_order)
+    ).fetchall():
+        items = active.decrypt_json(
+            storage.ctx_layout(active.library_id, candidate["document"]),
+            candidate["items"],
+        )
+        ordered = sorted(items, key=placement_order)
         if all(matches(i, f) for i, f in zip(ordered, fields, strict=True)):
-            sources[candidate["hash"]] = candidate["id"]
+            cand_info = active.decrypt_json(
+                storage.ctx_project(active.library_id, candidate["document"], "info"),
+                candidate["info"],
+            )
+            sources[cand_info["hash"]] = candidate["id"]
     return next(iter(sources.values())) if len(sources) == 1 else None
 
 
-def describe(con, row):
+def describe(con, row, crypto=None):
+    active = crypto or crypto_for(con)
     info, spec = json.loads(row["info"]), Spec.model_validate_json(row["spec"])
-    layout = con.execute(
+    layout_row = con.execute(
         "SELECT items FROM layouts WHERE document=?", (row["document"],)
     ).fetchone()
-    info["flatSource"] = placement_source(con, row, info)
+    layout_items = (
+        active.decrypt_json(
+            storage.ctx_layout(active.library_id, row["document"]),
+            layout_row["items"],
+        )
+        if layout_row
+        else []
+    )
+    info["flatSource"] = placement_source(con, row, info, active)
+    history = []
+    for h in con.execute(
+        "SELECT rev, created, reviewer FROM revisions WHERE project=? ORDER BY rev DESC",
+        (row["id"],),
+    ).fetchall():
+        entry = dict(h)
+        entry["reviewer"] = active.decrypt_text(
+            storage.ctx_revision(active.library_id, row["id"], entry["rev"], "reviewer"),
+            entry["reviewer"],
+        )
+        history.append(entry)
     return dict(
-        layout=json.loads(layout[0]) if layout else [],
+        layout=layout_items,
         id=row["id"],
         name=row["name"],
         workspace=row["workspace"],
@@ -335,18 +422,12 @@ def describe(con, row):
         florida=info["hash"] == FL,
         custom=not scenarios(info["hash"]),
         scenarios=[{"name": n, "answers": a} for n, a, _ in scenarios(info["hash"])]
-        or custom_suite(con, row),
+        or custom_suite(con, row, active),
         blockers=spec.blockers(info),
         report=json.loads(row["report"] or "null"),
         reviewer=row["reviewer"],
         approved=row["approved"],
-        history=[
-            dict(r)
-            for r in con.execute(
-                "SELECT rev, created, reviewer FROM revisions WHERE project=? ORDER BY rev DESC",
-                (row["id"],),
-            )
-        ],
+        history=history,
     )
 
 
@@ -361,14 +442,28 @@ def validate(spec, info, allow_fault=False):
 def health():
     with db() as con:
         con.execute("SELECT 1")
+        active = crypto_for(con)
     return {
         "version": VERSION,
         "storage": True,
+        "encryption": {
+            "enabled": True,
+            "version": storage.ENCRYPTION_VERSION,
+            "provider": active.provider.name,
+            "keyId": active.active_key_id,
+        },
         **({"hosted": True} if hosted.HOSTED else {}),
         "python": sys.version.split()[0],
         "dependencies": {
             k: importlib.metadata.version(k)
-            for k in ["fastapi", "pypdf", "pypdfium2", "pillow", "reportlab"]
+            for k in [
+                "fastapi",
+                "pypdf",
+                "pypdfium2",
+                "pillow",
+                "reportlab",
+                "cryptography",
+            ]
         },
     }
 
@@ -395,52 +490,75 @@ LATEST = """
 @app.get("/api/projects")
 def projects():
     with db() as con:
-        return [
-            dict(r)
-            for r in con.execute(
-                """
+        active = crypto_for(con)
+        rows = con.execute(
+            """
             SELECT w.id,w.name,COUNT(DISTINCT i.document) AS documents,
             COUNT(*) AS interviews,COUNT(r.approved) AS approved,MAX(r.created) AS created
             """
-                + LATEST
-                + " GROUP BY w.id ORDER BY created DESC, w.rowid DESC"
+            + LATEST
+            + " GROUP BY w.id ORDER BY created DESC, w.rowid DESC"
+        ).fetchall()
+        result = []
+        for r in rows:
+            item = dict(r)
+            item["name"] = active.decrypt_text(
+                storage.ctx_workspace(active.library_id, item["id"]), item["name"]
             )
-        ]
+            result.append(item)
+        return result
 
 
-def overview(con, wid):
+def overview(con, wid, crypto=None):
+    active = crypto or crypto_for(con)
     workspace = con.execute(
         "SELECT id,name FROM workspaces WHERE id=?", (wid,)
     ).fetchone()
     if not workspace:
         raise HTTPException(404, "Project not found.")
+    ws_dict = dict(workspace)
+    ws_dict["name"] = active.decrypt_text(
+        storage.ctx_workspace(active.library_id, wid), ws_dict["name"]
+    )
     documents = {}
     for r in con.execute(
         """
       SELECT p.id AS document,p.name AS filename,
-      json_array_length(p.info,'$.pages') AS pages,
-      json_array_length(p.info,'$.fields') AS fields, json_array_length(p.info,'$.parts') AS parts,
+      p.page_count AS pages, p.field_count AS fields, p.part_count AS parts,
       i.id,i.name,r.rev,r.approved,r.created
       """
         + LATEST
         + " WHERE w.id=? ORDER BY p.rowid,i.rowid",
         (wid,),
-    ):
-        doc = documents.setdefault(
-            r["document"],
-            {
-                "id": r["document"],
-                "name": r["filename"],
+    ).fetchall():
+        doc_id = r["document"]
+        if doc_id not in documents:
+            documents[doc_id] = {
+                "id": doc_id,
+                "name": active.decrypt_text(
+                    storage.ctx_project(active.library_id, doc_id, "name"),
+                    r["filename"],
+                ),
                 "pages": r["pages"],
                 "fields": r["fields"],
                 "packet": bool(r["parts"]),
                 "interviews": [],
-            },
+            }
+        doc = documents[doc_id]
+        interview_name = active.decrypt_text(
+            storage.ctx_interview(active.library_id, r["id"], wid, doc_id),
+            r["name"],
         )
         doc["interviews"].append(
-            {k: r[k] for k in ("id", "name", "rev", "approved", "created")}
+            {
+                "id": r["id"],
+                "name": interview_name,
+                "rev": r["rev"],
+                "approved": r["approved"],
+                "created": r["created"],
+            }
         )
-    return {**dict(workspace), "documents": list(documents.values())}
+    return {**ws_dict, "documents": list(documents.values())}
 
 
 @app.get("/api/workspaces/{wid}")
@@ -461,31 +579,51 @@ class Rename(Name):
 @app.post("/api/workspaces/{wid}/rename")
 def rename(wid: str, body: Rename):
     with db() as con:
+        active = crypto_for(con)
         if body.interview and body.document:
             raise HTTPException(422, "Choose one item to rename.")
         if body.interview:
+            target = con.execute(
+                "SELECT document FROM interviews WHERE id=? AND workspace=?",
+                (body.interview, wid),
+            ).fetchone()
+            if not target:
+                raise HTTPException(404, "Item not found in this project.")
+            doc_id = target["document"]
+            enc_name = active.encrypt_text(
+                storage.ctx_interview(active.library_id, body.interview, wid, doc_id),
+                body.name,
+            )
+            name_hmac = active.interview_name_hmac(doc_id, body.name)
             try:
                 changed = con.execute(
-                    "UPDATE interviews SET name=? WHERE id=? AND workspace=?",
-                    (body.name, body.interview, wid),
+                    "UPDATE interviews SET name=?, name_hmac=? WHERE id=? AND workspace=?",
+                    (enc_name, name_hmac, body.interview, wid),
                 )
             except sqlite3.IntegrityError:
                 raise HTTPException(
                     409, "That interview name is already in use for this PDF."
                 )
         elif body.document:
+            enc_doc_name = active.encrypt_text(
+                storage.ctx_project(active.library_id, body.document, "name"),
+                body.name,
+            )
             changed = con.execute(
                 """UPDATE projects SET name=? WHERE id=? AND EXISTS(
                              SELECT 1 FROM interviews WHERE workspace=? AND document=projects.id)""",
-                (body.name, body.document, wid),
+                (enc_doc_name, body.document, wid),
             )
         else:
+            enc_ws_name = active.encrypt_text(
+                storage.ctx_workspace(active.library_id, wid), body.name
+            )
             changed = con.execute(
-                "UPDATE workspaces SET name=? WHERE id=?", (body.name, wid)
+                "UPDATE workspaces SET name=? WHERE id=?", (enc_ws_name, wid)
             )
         if not changed.rowcount:
             raise HTTPException(404, "Item not found in this project.")
-        return overview(con, wid)
+        return overview(con, wid, active)
 
 
 class DeleteProject(Strict):
@@ -499,7 +637,8 @@ class DeleteProject(Strict):
 def delete_project(wid: str, body: DeleteProject):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        project = overview(con, wid)
+        active = crypto_for(con)
+        project = overview(con, wid, active)
         docs = project["documents"]
         if (
             project["name"] != body.name
@@ -546,6 +685,7 @@ class NewInterview(Name):
 def new_interview(wid: str, body: NewInterview):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
+        active = crypto_for(con)
         row = con.execute(
             """SELECT p.info FROM projects p JOIN interviews i ON p.id=i.document
                       WHERE i.workspace=? AND p.id=?""",
@@ -553,11 +693,21 @@ def new_interview(wid: str, body: NewInterview):
         ).fetchone()
         if not row:
             raise HTTPException(404, "Document not found in this project.")
-        info = json.loads(row["info"])
+        info = active.decrypt_json(
+            storage.ctx_project(active.library_id, body.document, "info"), row["info"]
+        )
         if not info["fields"]:
             raise HTTPException(422, "This PDF has no native form fields.")
         if body.copy_from:
-            origin = get(con, body.copy_from)
+            origin = get(
+                con,
+                body.copy_from,
+                crypto=active,
+                include_source=False,
+                include_info=False,
+                include_spec=True,
+                include_names=False,
+            )
             if origin["workspace"] != wid or origin["document"] != body.document:
                 raise HTTPException(
                     422, "Only interviews for the same PDF can be copied."
@@ -567,20 +717,33 @@ def new_interview(wid: str, body: NewInterview):
             spec = propose(info)
         validate(spec, info)
         iid = uuid4().hex
+        enc_name = active.encrypt_text(
+            storage.ctx_interview(active.library_id, iid, wid, body.document),
+            body.name,
+        )
+        name_hmac = active.interview_name_hmac(body.document, body.name)
         try:
             con.execute(
-                "INSERT INTO interviews VALUES(?,?,?,?)",
-                (iid, wid, body.document, body.name),
+                "INSERT INTO interviews(id,workspace,document,name,name_hmac) VALUES(?,?,?,?,?)",
+                (iid, wid, body.document, enc_name, name_hmac),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(
                 409, "That interview name is already in use for this PDF."
             )
+        enc_spec = active.encrypt_json_str(
+            storage.ctx_revision(active.library_id, iid, 1, "spec"),
+            spec.model_dump_json(),
+        )
         con.execute(
             "INSERT INTO revisions(project,rev,spec) VALUES(?,1,?)",
-            (iid, spec.model_dump_json()),
+            (iid, enc_spec),
         )
-        return describe(con, get(con, iid))
+        return describe(
+            con,
+            get(con, iid, crypto=active, include_report=True, include_reviewer=True),
+            active,
+        )
 
 
 @app.post("/api/projects")
@@ -655,29 +818,57 @@ def create(file: UploadFile, workspace: str | None = None):
 
 
 def store_document(
-    con, workspace, name, filename, info, data, spec, interview_name="Main interview"
+    con,
+    workspace,
+    name,
+    filename,
+    info,
+    data,
+    spec,
+    interview_name="Main interview",
+    crypto=None,
 ):
+    active = crypto or crypto_for(con)
+    lib = active.library_id
     pid = uuid4().hex
     if workspace is None:
         workspace = pid
-        con.execute("INSERT INTO workspaces VALUES(?,?)", (workspace, name))
+        enc_ws_name = active.encrypt_text(storage.ctx_workspace(lib, workspace), name)
+        con.execute(
+            "INSERT INTO workspaces(id,name) VALUES(?,?)", (workspace, enc_ws_name)
+        )
     elif not con.execute(
         "SELECT 1 FROM workspaces WHERE id=?", (workspace,)
     ).fetchone():
         raise HTTPException(404, "Project not found.")
+    page_count, field_count, part_count = storage.derived_project_counts(info)
+    enc_filename = active.encrypt_text(storage.ctx_project(lib, pid, "name"), filename)
+    enc_info = active.encrypt_json(storage.ctx_project(lib, pid, "info"), info)
+    enc_source = active.encrypt_bytes(storage.ctx_project(lib, pid, "source"), data)
     con.execute(
-        "INSERT INTO projects VALUES(?,?,?,?)",
-        (pid, filename, json.dumps(info), data),
+        "INSERT INTO projects(id,name,info,source,page_count,field_count,part_count) VALUES(?,?,?,?,?,?,?)",
+        (pid, enc_filename, enc_info, enc_source, page_count, field_count, part_count),
     )
+    enc_interview_name = active.encrypt_text(
+        storage.ctx_interview(lib, pid, workspace, pid), interview_name
+    )
+    name_hmac = active.interview_name_hmac(pid, interview_name)
     con.execute(
-        "INSERT INTO interviews VALUES(?,?,?,?)",
-        (pid, workspace, pid, interview_name),
+        "INSERT INTO interviews(id,workspace,document,name,name_hmac) VALUES(?,?,?,?,?)",
+        (pid, workspace, pid, enc_interview_name, name_hmac),
+    )
+    enc_spec = active.encrypt_json_str(
+        storage.ctx_revision(lib, pid, 1, "spec"), spec.model_dump_json()
     )
     con.execute(
         "INSERT INTO revisions(project,rev,spec) VALUES(?,1,?)",
-        (pid, spec.model_dump_json()),
+        (pid, enc_spec),
     )
-    return describe(con, get(con, pid))
+    return describe(
+        con,
+        get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+        active,
+    )
 
 
 base = "/api/projects/{pid}"
@@ -686,7 +877,20 @@ base = "/api/projects/{pid}"
 @app.get(base)
 def project(pid: str, revision: int | None = None):
     with db() as con:
-        return describe(con, get(con, pid, revision))
+        active = crypto_for(con)
+        row = get(
+            con,
+            pid,
+            revision,
+            crypto=active,
+            include_source=False,
+            include_info=True,
+            include_spec=True,
+            include_report=True,
+            include_reviewer=True,
+            include_names=True,
+        )
+        return describe(con, row, active)
 
 
 class Example(Strict):
@@ -706,8 +910,8 @@ class Change(Strict):
     answers: dict[str, str | bool] = Field(default_factory=dict, max_length=500)
 
 
-def current(con, pid, revision):
-    row = get(con, pid)
+def current(con, pid, revision, **kwargs):
+    row = get(con, pid, **kwargs)
     if row["rev"] != revision:
         raise HTTPException(409, "A newer revision exists. Reload before continuing.")
     return row
@@ -716,6 +920,7 @@ def current(con, pid, revision):
 @app.get("/api/jev")
 def settings():
     with db() as con:
+        crypto_for(con)
         tokens = con.execute(
             "SELECT COALESCE(SUM(tokens),0) FROM jev_usage"
         ).fetchone()[0]
@@ -743,7 +948,9 @@ async def configure(request: Request):
     if data["key"] is None:
         jev.key_file(HOME).unlink(missing_ok=True)
     else:
-        jev.save_key(HOME, data["key"])
+        with db() as con:
+            active = crypto_for(con)
+        jev.save_key(HOME, data["key"], crypto=active)
     return settings()
 
 
@@ -751,7 +958,11 @@ async def configure(request: Request):
 def probe():
     tokens, _ = jev.classify(HOME, jev.PROBE)
     with db() as con:
-        con.execute("INSERT INTO jev_usage(document,tokens) VALUES(NULL,?)", (tokens,))
+        crypto_for(con)
+        con.execute(
+            "INSERT INTO jev_usage(id,document,tokens) VALUES(?,NULL,?)",
+            (uuid4().hex, tokens),
+        )
     return {**settings(), "probe": tokens}
 
 
@@ -765,12 +976,19 @@ def legacy_captions(source):
     }
 
 
-def mapping_fields(row):
+def mapping_fields(con, row, crypto):
     info = json.loads(row["info"])
     original = [f for f in info["fields"] if f["type"] in ("text", "check", "choice")]
     if info.get("checkboxCaptions") or not any(f["type"] == "check" for f in original):
         return original, original
-    captions = legacy_captions(row["source"])
+    source_row = con.execute(
+        "SELECT source FROM projects WHERE id=?", (row["document"],)
+    ).fetchone()
+    source = crypto.decrypt_bytes(
+        storage.ctx_project(crypto.library_id, row["document"], "source"),
+        source_row["source"],
+    )
+    captions = legacy_captions(source)
     if not captions:
         return original, original
     fields = []
@@ -785,20 +1003,35 @@ def mapping_fields(row):
 @app.get(base + "/mapping")
 def mapping(pid: str, revision: int):
     with db() as con:
-        row = current(con, pid, revision)
+        active = crypto_for(con)
+        row = current(
+            con,
+            pid,
+            revision,
+            crypto=active,
+            include_source=False,
+            include_info=True,
+            include_spec=False,
+            include_names=False,
+        )
         document = row["document"]
         tokens = con.execute(
             "SELECT COALESCE(SUM(tokens),0) FROM jev_usage WHERE document=?",
             (document,),
         ).fetchone()[0]
-        cached = {
-            r["batch"]: json.loads(r["suggestions"])
-            for r in con.execute(
-                "SELECT batch,suggestions FROM jev_usage WHERE document=? AND batch IS NOT NULL",
-                (document,),
-            )
-        }
-    fields, original = mapping_fields(row)
+        cached = {}
+        for r in con.execute(
+            "SELECT id,batch,suggestions FROM jev_usage WHERE document=? AND batch IS NOT NULL",
+            (document,),
+        ).fetchall():
+            if r["suggestions"] is not None:
+                cached[r["batch"]] = active.decrypt_json(
+                    storage.ctx_jev_usage(
+                        active.library_id, r["id"], document, r["batch"]
+                    ),
+                    r["suggestions"],
+                )
+        fields, original = mapping_fields(con, row, active)
     local = {f["id"]: jev.local(f) for f in fields}
     # Keep paid results for unaffected fields when a batch has old checkbox text.
     prior = list(jev.batches(original)) if fields is not original and cached else []
@@ -843,15 +1076,33 @@ def analyze(pid: str, body: MappingRequest):
         raise HTTPException(409, "A mapping request is in progress. Resume shortly.")
     try:
         with db() as con:
-            row = current(con, pid, body.revision)
+            active = crypto_for(con)
+            row = current(
+                con,
+                pid,
+                body.revision,
+                crypto=active,
+                include_source=False,
+                include_info=True,
+                include_spec=False,
+                include_names=False,
+            )
             document = row["document"]
             prior = con.execute(
-                "SELECT suggestions FROM jev_usage WHERE document=? AND batch=?",
+                "SELECT id,suggestions FROM jev_usage WHERE document=? AND batch=?",
                 (document, body.batch),
             ).fetchone()
-            if prior:
-                return {"rows": json.loads(prior[0]), "tokens": 0}
-        fields, _ = mapping_fields(row)
+            if prior and prior["suggestions"] is not None:
+                return {
+                    "rows": active.decrypt_json(
+                        storage.ctx_jev_usage(
+                            active.library_id, prior["id"], document, body.batch
+                        ),
+                        prior["suggestions"],
+                    ),
+                    "tokens": 0,
+                }
+            fields, _ = mapping_fields(con, row, active)
         for digest, payload in jev.batches(fields):
             if digest == body.batch:
                 tokens, answers = jev.classify(HOME, payload)
@@ -861,10 +1112,25 @@ def analyze(pid: str, body: MappingRequest):
                         rows[f["id"]] = jev.local(f)
                 with db() as con:
                     con.execute("BEGIN IMMEDIATE")
-                    get(con, pid)
+                    active = crypto_for(con)
+                    get(
+                        con,
+                        pid,
+                        crypto=active,
+                        include_info=False,
+                        include_spec=False,
+                        include_names=False,
+                    )
+                    usage_id = uuid4().hex
+                    enc_suggestions = active.encrypt_json(
+                        storage.ctx_jev_usage(
+                            active.library_id, usage_id, document, digest
+                        ),
+                        rows,
+                    )
                     con.execute(
-                        "INSERT INTO jev_usage VALUES(?,?,?,?)",
-                        (document, digest, tokens, json.dumps(rows)),
+                        "INSERT INTO jev_usage(id,document,batch,tokens,suggestions) VALUES(?,?,?,?,?)",
+                        (usage_id, document, digest, tokens, enc_suggestions),
                     )
                 return {"rows": rows, "tokens": tokens}
         raise HTTPException(409, "This suggestion batch changed. Reopen Smart mapping.")
@@ -888,7 +1154,15 @@ class Locate(ImageConsent):
 
 def lookup_image(pid, body):
     with db() as con:
-        row = current(con, pid, body.revision)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            include_source=True,
+            include_info=True,
+            include_spec=False,
+            include_names=False,
+        )
     if json.loads(row["info"])["fields"]:
         raise HTTPException(409, "Image lookup requires a flat document.")
     image = worker("lookup-image", row["source"], page=body.page)
@@ -925,11 +1199,12 @@ def locate_page(pid: str, body: ImageConsent):
 def record_lookup(document, result):
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
+        crypto_for(con)
         if not con.execute("SELECT 1 FROM projects WHERE id=?", (document,)).fetchone():
             document = None
         con.execute(
-            "INSERT INTO jev_usage(document,tokens) VALUES(?,?)",
-            (document, result["tokens"]),
+            "INSERT INTO jev_usage(id,document,tokens) VALUES(?,?,?)",
+            (uuid4().hex, document, result["tokens"]),
         )
     return result
 
@@ -943,7 +1218,15 @@ class Preview(PageRequest):
 def preview_page(pid: str, body: Preview):
     """A draft stays in memory. Never replace a saved output or update a report."""
     with db() as con:
-        row = current(con, pid, body.revision)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            include_source=True,
+            include_info=True,
+            include_spec=True,
+            include_names=False,
+        )
     info = json.loads(row["info"])
     spec = Spec.model_validate_json(row["spec"])
     if spec.blockers(info):
@@ -985,7 +1268,15 @@ class Layout(Strict):
 @app.post(base + "/detect")
 def detect_page(pid: str, body: PageRequest):
     with db() as con:
-        row = current(con, pid, body.revision)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            include_source=True,
+            include_info=True,
+            include_spec=False,
+            include_names=False,
+        )
     if json.loads(row["info"])["fields"]:
         raise HTTPException(409, "Use field placement on a flat PDF.")
     return worker("detect", row["source"], page=body.page)
@@ -994,7 +1285,15 @@ def detect_page(pid: str, body: PageRequest):
 @app.post(base + "/prepare")
 def prepare_copy(pid: str, body: Layout):
     with db() as con:
-        row = current(con, pid, body.revision)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            include_source=True,
+            include_info=False,
+            include_spec=False,
+            include_names=False,
+        )
     items = [item.model_dump(exclude_defaults=True, mode="json") for item in body.items]
     if sum(1 + len(i.get("lines", [])) for i in items) > 500:
         raise HTTPException(
@@ -1009,20 +1308,40 @@ def prepare_copy(pid: str, body: Layout):
     info["flatSource"] = pid
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
-        row = current(con, pid, body.revision)
+        active = crypto_for(con)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            crypto=active,
+            include_source=False,
+            include_info=False,
+            include_spec=False,
+            include_names=True,
+        )
         previous = None
         labels = None
         if body.editing:
-            old = current(con, body.editing.interview, body.editing.revision)
+            old = current(
+                con,
+                body.editing.interview,
+                body.editing.revision,
+                crypto=active,
+                include_source=False,
+                include_info=True,
+                include_spec=True,
+                include_names=False,
+            )
+            old_info = json.loads(old["info"])
             if (
                 old["workspace"] != row["workspace"]
-                or placement_source(con, old, json.loads(old["info"])) != pid
+                or placement_source(con, old, old_info, active) != pid
             ):
                 raise HTTPException(
                     409, "These placements belong to another PDF. Reopen Map fields."
                 )
             previous = Spec.model_validate_json(old["spec"])
-            labels = {f["id"]: f["label"] for f in json.loads(old["info"])["fields"]}
+            labels = {f["id"]: f["label"] for f in old_info["fields"]}
         try:
             spec = placed_spec(info, items, previous, labels)
         except ValueError as exc:
@@ -1039,28 +1358,44 @@ def prepare_copy(pid: str, body: Layout):
         else:
             # Record legacy parent links before replacing the flat source's last layout.
             for prior in con.execute(
-                """SELECT p.id,p.info,i.workspace FROM projects p
-                    JOIN interviews i ON p.id=i.document WHERE i.workspace=?
-                    AND json_extract(p.info,'$.flatSource') IS NULL
-                    AND json_extract(p.info,'$.fields[0].name')='Docky 1'""",
+                """SELECT DISTINCT p.id, p.info, i.workspace FROM projects p
+                    JOIN interviews i ON p.id=i.document
+                    WHERE i.workspace=? AND p.field_count > 0""",
                 (row["workspace"],),
             ).fetchall():
-                old_info = json.loads(prior["info"])
-                if placement_source(con, prior, old_info) == pid:
+                old_info = active.decrypt_json(
+                    storage.ctx_project(active.library_id, prior["id"], "info"),
+                    prior["info"],
+                )
+                if (
+                    old_info.get("flatSource") is None
+                    and old_info.get("fields")
+                    and old_info["fields"][0].get("name") == "Docky 1"
+                    and placement_source(con, prior, old_info, active) == pid
+                ):
                     old_info["flatSource"] = pid
+                    enc_updated_info = active.encrypt_json(
+                        storage.ctx_project(active.library_id, prior["id"], "info"),
+                        old_info,
+                    )
                     con.execute(
                         "UPDATE projects SET info=? WHERE id=?",
-                        (json.dumps(old_info), prior["id"]),
+                        (enc_updated_info, prior["id"]),
                     )
-            con.execute(
-                "INSERT OR REPLACE INTO layouts VALUES(?,?)",
-                (row["document"], json.dumps(items)),
+            enc_items = active.encrypt_json(
+                storage.ctx_layout(active.library_id, row["document"]), items
             )
-        return store_document(con, row["workspace"], stem, filename, info, data, spec)
+            con.execute(
+                "INSERT OR REPLACE INTO layouts(document,items,item_count) VALUES(?,?,?)",
+                (row["document"], enc_items, len(items)),
+            )
+        return store_document(
+            con, row["workspace"], stem, filename, info, data, spec, crypto=active
+        )
 
 
 packets.install(app, db, current, worker, store_document, LIMIT)
-sharing.install(app, db, get, current, worker)
+sharing.install(app, db, get, current, worker, crypto_for)
 
 
 class Organize(Strict):
@@ -1072,7 +1407,15 @@ class Organize(Strict):
 @app.post(base + "/organize")
 def organize(pid: str, body: Organize):
     with db() as con:
-        row = current(con, pid, body.revision)
+        row = current(
+            con,
+            pid,
+            body.revision,
+            include_source=False,
+            include_info=True,
+            include_spec=True,
+            include_names=False,
+        )
     spec = Spec.model_validate_json(row["spec"])
     payload = jev.organization(spec, json.loads(row["info"]), body.offset)
     if not payload["questions"]:
@@ -1107,22 +1450,56 @@ def change(pid: str, action: str, body: Change):
     with db() as con:
         if action not in ("tests", "render"):
             con.execute("BEGIN IMMEDIATE")
-        row = current(con, pid, body.revision)
+        active = crypto_for(con)
+        lib = active.library_id
+        row = current(
+            con,
+            pid,
+            body.revision,
+            crypto=active,
+            include_source=(action in ("tests", "render")),
+            include_info=True,
+            include_spec=True,
+            include_report=(action == "approve"),
+            include_reviewer=False,
+            include_names=False,
+        )
         info, spec = json.loads(row["info"]), Spec.model_validate_json(row["spec"])
         if action == "restore" and body.restore:
-            previous = get(con, pid, body.restore)
+            previous = get(
+                con,
+                pid,
+                body.restore,
+                crypto=active,
+                include_source=False,
+                include_info=False,
+                include_spec=True,
+                include_names=False,
+            )
+            new_rev = row["rev"] + 1
+            enc_spec = active.encrypt_json_str(
+                storage.ctx_revision(lib, pid, new_rev, "spec"), previous["spec"]
+            )
+            enc_suite = active.encrypt_json(
+                storage.ctx_suite(lib, pid, new_rev),
+                custom_suite(con, previous, active),
+            )
             try:
                 con.execute(
                     "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, row["rev"] + 1, previous["spec"]),
+                    (pid, new_rev, enc_spec),
                 )
                 con.execute(
-                    "INSERT INTO suites VALUES(?,?,?)",
-                    (pid, row["rev"] + 1, json.dumps(custom_suite(con, previous))),
+                    "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
+                    (pid, new_rev, enc_suite),
                 )
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Revision changed. Reload.")
-            return describe(con, get(con, pid))
+            return describe(
+                con,
+                get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+                active,
+            )
         if action == "examples":
             if scenarios(info["hash"]) or len(body.examples) != 2 or not info["fields"]:
                 raise HTTPException(422, "Two cases are needed for a new form.")
@@ -1150,22 +1527,30 @@ def change(pid: str, action: str, body: Change):
                         and value not in by_id[key]["options"]
                     ):
                         raise HTTPException(422, "Choose an available expected option.")
+            new_rev = row["rev"] + 1
+            enc_spec = active.encrypt_json_str(
+                storage.ctx_revision(lib, pid, new_rev, "spec"), row["spec"]
+            )
+            enc_suite = active.encrypt_json(
+                storage.ctx_suite(lib, pid, new_rev),
+                [i.model_dump() for i in body.examples],
+            )
             try:
                 con.execute(
                     "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, row["rev"] + 1, row["spec"]),
+                    (pid, new_rev, enc_spec),
                 )
                 con.execute(
-                    "INSERT INTO suites VALUES(?,?,?)",
-                    (
-                        pid,
-                        row["rev"] + 1,
-                        json.dumps([i.model_dump() for i in body.examples]),
-                    ),
+                    "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
+                    (pid, new_rev, enc_suite),
                 )
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Revision changed. Reload.")
-            return describe(con, get(con, pid))
+            return describe(
+                con,
+                get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+                active,
+            )
         if action in ("save", "fault"):
             if action == "fault":
                 if info["hash"] != FL or spec.bindings["f28"].question != "q4":
@@ -1184,14 +1569,23 @@ def change(pid: str, action: str, body: Change):
                     for b in Spec.model_validate_json(row["spec"]).bindings.values()
                 ),
             )
+            new_rev = row["rev"] + 1
+            enc_spec = active.encrypt_json_str(
+                storage.ctx_revision(lib, pid, new_rev, "spec"),
+                spec.model_dump_json(),
+            )
             try:
                 con.execute(
                     "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, row["rev"] + 1, spec.model_dump_json()),
+                    (pid, new_rev, enc_spec),
                 )
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Revision changed. Reload.")
-            return describe(con, get(con, pid))
+            return describe(
+                con,
+                get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+                active,
+            )
         if action == "approve":
             report = json.loads(row["report"] or "{}")
             if (
@@ -1203,14 +1597,22 @@ def change(pid: str, action: str, body: Change):
                 raise HTTPException(
                     409, "Resolve review items and pass both checks before approval."
                 )
+            enc_reviewer = active.encrypt_text(
+                storage.ctx_revision(lib, pid, row["rev"], "reviewer"),
+                body.reviewer.strip(),
+            )
             con.execute(
                 "UPDATE revisions SET reviewer=?,approved=CURRENT_TIMESTAMP WHERE project=? AND rev=?",
-                (body.reviewer.strip(), pid, row["rev"]),
+                (enc_reviewer, pid, row["rev"]),
             )
-            return describe(con, get(con, pid))
+            return describe(
+                con,
+                get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+                active,
+            )
         if action not in ("tests", "render"):
             raise HTTPException(404)
-        examples = custom_suite(con, row)
+        examples = custom_suite(con, row, active)
         if action == "tests" and not scenarios(info["hash"]) and not examples:
             raise HTTPException(409, "No reviewed scenarios for this source.")
         if action == "render":
@@ -1229,16 +1631,28 @@ def change(pid: str, action: str, body: Change):
             examples=examples,
         )
         con.execute("BEGIN IMMEDIATE")
-        current(con, pid, body.revision)
+        current(
+            con,
+            pid,
+            body.revision,
+            crypto=active,
+            include_info=False,
+            include_spec=False,
+            include_names=False,
+        )
         con.execute(
             "DELETE FROM outputs WHERE project=? AND rev=? AND kind=?",
             (pid, row["rev"], action),
         )
         for case in result.get("cases", [result]):
             oid = uuid4().hex
+            enc_pdf = active.encrypt_bytes(
+                storage.ctx_output(lib, oid, pid, row["rev"], action),
+                base64.b64decode(case["pdf"]),
+            )
             con.execute(
-                "INSERT INTO outputs VALUES(?,?,?,?,?)",
-                (oid, pid, row["rev"], action, base64.b64decode(case["pdf"])),
+                "INSERT INTO outputs(id,project,rev,kind,pdf) VALUES(?,?,?,?,?)",
+                (oid, pid, row["rev"], action, enc_pdf),
             )
             case["pdf"] = f"/api/projects/{pid}/pdf/{oid}"
         if action == "tests":
@@ -1246,9 +1660,12 @@ def change(pid: str, action: str, body: Change):
                 revision=row["rev"],
                 passed=all(not case["issues"] for case in result["cases"]),
             )
+            enc_report = active.encrypt_json(
+                storage.ctx_revision(lib, pid, row["rev"], "report"), result
+            )
             con.execute(
                 "UPDATE revisions SET report=? WHERE project=? AND rev=?",
-                (json.dumps(result), pid, row["rev"]),
+                (enc_report, pid, row["rev"]),
             )
             if not result["passed"]:
                 con.execute(
@@ -1261,17 +1678,52 @@ def change(pid: str, action: str, body: Change):
 @app.get(base + "/pdf/{key}")
 def document(pid: str, key: str, page: int | None = None, part: int | None = None):
     with db() as con:
+        active = crypto_for(con)
         if key == "source":
-            data = get(con, pid)["source"]
+            row = get(
+                con,
+                pid,
+                crypto=active,
+                include_source=True,
+                include_info=(part is not None),
+                include_spec=False,
+                include_names=False,
+            )
+            data = row["source"]
+            parts = json.loads(row["info"]).get("parts", []) if part is not None else None
         else:
             found = con.execute(
-                "SELECT pdf FROM outputs WHERE project=? AND id=?", (pid, key)
+                "SELECT id,project,rev,kind,pdf FROM outputs WHERE project=? AND id=?",
+                (pid, key),
             ).fetchone()
             if not found:
                 raise HTTPException(404)
-            data = found["pdf"]
+            data = active.decrypt_bytes(
+                storage.ctx_output(
+                    active.library_id,
+                    found["id"],
+                    found["project"],
+                    found["rev"],
+                    found["kind"],
+                ),
+                found["pdf"],
+            )
+            parts = (
+                json.loads(
+                    get(
+                        con,
+                        pid,
+                        crypto=active,
+                        include_source=False,
+                        include_info=True,
+                        include_spec=False,
+                        include_names=False,
+                    )["info"]
+                ).get("parts", [])
+                if part is not None
+                else None
+            )
         if part is not None:
-            parts = json.loads(get(con, pid)["info"]).get("parts", [])
             if not 1 <= part <= len(parts):
                 raise HTTPException(404)
             data = base64.b64decode(worker("part", data, **parts[part - 1])["pdf"])
@@ -1291,8 +1743,20 @@ def document(pid: str, key: str, page: int | None = None, part: int | None = Non
 @app.get(base + "/export/{revision}")
 def export(pid: str, revision: int, docassemble: bool = False):
     with db() as con:
-        row = current(con, pid, revision)
-        state = describe(con, row)
+        active = crypto_for(con)
+        row = current(
+            con,
+            pid,
+            revision,
+            crypto=active,
+            include_source=True,
+            include_info=True,
+            include_spec=True,
+            include_report=True,
+            include_reviewer=True,
+            include_names=True,
+        )
+        state = describe(con, row, active)
     if state["blockers"] or not state["approved"] or not state["report"]["passed"]:
         raise HTTPException(
             409, "Only a verified and reviewed revision can be released."

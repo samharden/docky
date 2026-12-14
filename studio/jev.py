@@ -4,12 +4,14 @@ import http.client
 import json
 import os
 import re
+import sqlite3
 import tempfile
 from hashlib import sha256
 
 from fastapi import HTTPException
 
 from . import hosted
+from .crypto import CryptoError, is_encrypted_text
 
 MODEL = "jev-latest"
 USD_PER_MILLION = 0.042
@@ -59,28 +61,84 @@ def key_file(home):
     return home / "jev.key"
 
 
-def save_key(home, key):
+def _local_crypto(home):
+    from . import storage
+
+    db_path = home / "studio.sqlite"
+    if not db_path.is_file():
+        raise HTTPException(
+            503, "Encrypted library is not initialized. Complete local setup first."
+        )
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        return storage.open_library(con, home=home, hosted_mode=False)
+    finally:
+        con.close()
+
+
+def save_key(home, key, *, crypto=None):
     if not isinstance(key, str) or not re.fullmatch(r"[!-~]{8,512}", key.strip()):
         raise HTTPException(422, "Enter a valid TypeSafe API key without spaces.")
+    from . import storage
+
+    active = crypto or _local_crypto(home)
+    envelope = active.encrypt_text(
+        storage.ctx_local_secret(active.library_id, "jev"), key.strip()
+    )
     home.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=home, delete=False) as tmp:
-        tmp.write(key.strip().encode("ascii"))
-    os.replace(tmp.name, key_file(home))
-
-
-def request(home, payload):
+    fd, tmp_name = tempfile.mkstemp(dir=home, prefix=".jev.", suffix=".tmp")
     try:
-        key = (
-            os.getenv("TYPESAFE_API_KEY", "").strip()
-            if hosted.HOSTED
-            else key_file(home).read_text("ascii")
-        )
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as tmp:
+            tmp.write(envelope)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_name, key_file(home))
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_key(home, *, crypto=None):
+    if hosted.HOSTED:
+        key = os.getenv("TYPESAFE_API_KEY", "").strip()
         if not key:
-            raise OSError
+            raise HTTPException(409, "Save a TypeSafe API key in AI settings first.")
+        return key
+    path = key_file(home)
+    if not path.is_file():
+        raise HTTPException(409, "Save a TypeSafe API key in AI settings first.")
+    try:
+        raw = path.read_text("ascii").strip()
     except (OSError, UnicodeError):
         raise HTTPException(
             409, "Save a TypeSafe API key in AI settings first."
         ) from None
+    if not is_encrypted_text(raw):
+        raise HTTPException(
+            409,
+            "Saved TypeSafe key is unencrypted or invalid. Remove and re-save it in AI settings.",
+        )
+    from . import storage
+
+    active = crypto or _local_crypto(home)
+    try:
+        key = active.decrypt_text(
+            storage.ctx_local_secret(active.library_id, "jev"), raw
+        )
+    except CryptoError as exc:
+        raise HTTPException(exc.status_code, exc.public_message) from None
+    if not key:
+        raise HTTPException(409, "Save a TypeSafe API key in AI settings first.")
+    return key
+
+
+def request(home, payload):
+    key = load_key(home)
     conn = http.client.HTTPSConnection("api.typesafe.ai", timeout=25)
     try:
         headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}

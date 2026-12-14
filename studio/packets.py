@@ -157,7 +157,15 @@ def install(app, db, current, worker, store, limit):
         with db() as con:
             rows = []
             for member in body.members:
-                row = current(con, member.id, member.revision)
+                row = current(
+                    con,
+                    member.id,
+                    member.revision,
+                    include_source=True,
+                    include_info=True,
+                    include_spec=True,
+                    include_names=True,
+                )
                 if row["workspace"] != wid or any(
                     r["document"] == row["document"] for r in rows
                 ):
@@ -200,7 +208,14 @@ def install(app, db, current, worker, store, limit):
         with db() as con:
             con.execute("BEGIN IMMEDIATE")
             for member in body.members:
-                current(con, member.id, member.revision)
+                current(
+                    con,
+                    member.id,
+                    member.revision,
+                    include_info=False,
+                    include_spec=False,
+                    include_names=False,
+                )
             return store(
                 con,
                 wid,
