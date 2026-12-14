@@ -25,3 +25,7 @@ tests/
 .DS_Store
 
 owner-setup.code
+library.json
+*.recovery.json
+*-manifest.json
+*.manifest.json

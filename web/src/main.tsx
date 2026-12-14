@@ -51,6 +51,12 @@ function App() {
     python: string;
     version: string;
     dependencies: Record<string, string>;
+    encryption?: {
+      enabled: boolean;
+      version: number;
+      provider: string;
+      keyId: string;
+    };
   }>();
   const [hosted, setHosted] = useState(false);
   const [drag, setDrag] = useState(false);
@@ -309,7 +315,11 @@ function App() {
                     </p>
                   ))}
                   <small>
-                    {hosted ? "Postgres" : "SQLite"} connected · AI optional
+                    {hosted ? "Postgres" : "SQLite"} connected
+                    {diag.encryption?.enabled
+                      ? ` · Encrypted (${diag.encryption.keyId})`
+                      : ""}{" "}
+                    · AI optional
                   </small>
                 </div>
               )}

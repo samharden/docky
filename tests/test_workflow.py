@@ -504,11 +504,14 @@ def test_upgrade_legacy_project_keeps_ids_and_revisions(tmp_path, monkeypatch):
     import json
     import sqlite3
 
+    from studio import encrypt_cli
     from studio.model import propose
     from studio.pdf import inspect
 
-    monkeypatch.setattr(api, "HOME", tmp_path)
-    old = sqlite3.connect(tmp_path / "studio.sqlite")
+    legacy_home = tmp_path / "legacy"
+    legacy_home.mkdir()
+    monkeypatch.setattr(api, "HOME", legacy_home)
+    old = sqlite3.connect(legacy_home / "studio.sqlite")
     data = (forms / "fruits.pdf").read_bytes()
     info = inspect(data)
     original = propose(info).model_dump_json()
@@ -529,6 +532,20 @@ def test_upgrade_legacy_project_keeps_ids_and_revisions(tmp_path, monkeypatch):
         )
     old.commit()
     old.close()
+    # Direct open of an unmigrated legacy DB must fail closed without modifying source.
+    with TestClient(api.app, headers={"X-Docky": "local"}) as c:
+        assert c.get("/api/auth/status").status_code == 503
+    # Explicit CLI migration preserves IDs, revisions, and source bytes in a fresh destination.
+    migrated_home = tmp_path / "migrated"
+    encrypt_cli.migrate_library(
+        source_sqlite=legacy_home / "studio.sqlite",
+        dest_home=migrated_home,
+    )
+    encrypt_cli.verify_migration(
+        source_sqlite=legacy_home / "studio.sqlite",
+        dest_home=migrated_home,
+    )
+    monkeypatch.setattr(api, "HOME", migrated_home)
     with TestClient(api.app, headers={"X-Docky": "local"}) as c:
         login(c)
         for _ in range(2):

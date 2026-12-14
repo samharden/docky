@@ -244,7 +244,13 @@ def test_printed_checkbox_and_old_cache(client, monkeypatch):
     assert "Unrelated" not in json.dumps(plan)
     # Recreate a saved pre-fix interview with one cached batch.
     with api.db() as con:
-        row = api.get(con, p["id"])
+        from uuid import uuid4
+
+        from studio import storage
+
+        crypto = api.crypto_for(con)
+        lib = crypto.library_id
+        row = api.get(con, p["id"], crypto=crypto)
         info = json.loads(row["info"])
         info.pop("checkboxCaptions")
         spec = json.loads(row["spec"])
@@ -267,14 +273,31 @@ def test_printed_checkbox_and_old_cache(client, monkeypatch):
             },
         )
         con.execute(
-            "UPDATE projects SET info=? WHERE id=?", (json.dumps(info), p["document"])
+            "UPDATE projects SET info=? WHERE id=?",
+            (
+                crypto.encrypt_json(storage.ctx_project(lib, p["document"], "info"), info),
+                p["document"],
+            ),
         )
         con.execute(
-            "UPDATE revisions SET spec=? WHERE project=?", (json.dumps(spec), p["id"])
+            "UPDATE revisions SET spec=? WHERE project=? AND rev=1",
+            (
+                crypto.encrypt_json(storage.ctx_revision(lib, p["id"], 1, "spec"), spec),
+                p["id"],
+            ),
         )
+        uid = uuid4().hex
         con.execute(
-            "INSERT INTO jev_usage VALUES(?,?,?,?)",
-            (p["document"], batch, 539, json.dumps(old)),
+            "INSERT INTO jev_usage(id,document,batch,tokens,suggestions) VALUES(?,?,?,?,?)",
+            (
+                uid,
+                p["document"],
+                batch,
+                539,
+                crypto.encrypt_json(
+                    storage.ctx_jev_usage(lib, uid, p["document"], batch), old
+                ),
+            ),
         )
     plan = client.get(url + "/mapping?revision=1").json()
     assert plan["pending"] == [] and plan["tokens"] == 539

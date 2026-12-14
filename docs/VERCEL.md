@@ -30,9 +30,14 @@ If you received the Git bundle, run `git clone Docky.bundle Docky` and `cd Docky
 | `DATABASE_URL` | Postgres URI, including the provider’s TLS options. If an integration supplies a differently named variable, copy its value here. |
 | `DOCKY_ADMIN_USERNAME` | Optional. Defaults to `docky`. Use a unique owner name. |
 | `DOCKY_ADMIN_PASSWORD` | A unique random password, at least 20 characters. Generate one with `openssl rand -hex 24`. |
+| `DOCKY_KEY_PROVIDER` | Managed key provider for application-level encryption at rest (`aws-kms`, `gcp-kms`, or `command`). See [ENCRYPTION_OPS.md](ENCRYPTION_OPS.md). |
+| `DOCKY_LIBRARY_ID` | Immutable 32-hex library ID output by `python -m studio.encrypt_cli init --postgres "$DATABASE_URL"` (or `migrate`). |
+| `DOCKY_ALLOWED_KEY_IDS` | Comma-separated approved wrapping key IDs (e.g., `v1`, or `v1,v2` during key rotation). |
+| `DOCKY_KMS_KEY_ID` / `DOCKY_KMS_REGION` (or `DOCKY_KMS_KEY_NAME`) | Managed KMS key identifier and narrowly scoped server credentials (`AWS_*` or `DOCKY_GCP_ACCESS_TOKEN`). Never place in client variables. |
 | `TYPESAFE_API_KEY` | Optional. Enables opt-in Jev requests. Leave unset to use local rules only. |
 
-4. Deploy. If the integration was attached after the first build, redeploy. Open the HTTPS production URL and sign in with your configured username (default **docky**) and password. Docky creates the tables on the first database request. Missing required settings produce a 503 response. See [Git deployment behavior](https://vercel.com/docs/git) before pushing subsequent changes.
+4. Provision the fresh encrypted database explicitly once using `.venv/bin/python -m studio.encrypt_cli init --postgres "$DATABASE_URL"` (or migrate an existing database via `studio.encrypt_cli migrate`), then save the printed `library_id` in `DOCKY_LIBRARY_ID` and export an offline recovery package. Never run migrations inside a web request. Live AWS KMS and GCP Cloud KMS integrations require verification in a staging cloud account before production use.
+5. Deploy. If the integration was attached after the first build, redeploy. Open the HTTPS production URL and sign in with your configured username (default **docky**) and password. Missing required credentials or key configuration produce a 503 response. See [Git deployment behavior](https://vercel.com/docs/git) before pushing subsequent changes.
 
 ## Verify access
 

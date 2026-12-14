@@ -531,11 +531,41 @@ def test_delete_project_cleanup_and_link_scope(client):
         files={"file": ("visitor.pdf", Path("fixtures/visitor.pdf").read_bytes())},
     ).json()
     with api.db() as con:
-        con.execute("INSERT INTO layouts VALUES(?,?)", (second["document"], "[]"))
+        from uuid import uuid4
+
+        from studio import storage
+
+        crypto = api.crypto_for(con)
+        lib = crypto.library_id
         con.execute(
-            "INSERT INTO jev_usage VALUES(?,?,?,?)", (p["document"], "abc", 51, "{}")
+            "INSERT INTO layouts(document,items,item_count) VALUES(?,?,?)",
+            (
+                second["document"],
+                crypto.encrypt_json(storage.ctx_layout(lib, second["document"]), []),
+                0,
+            ),
         )
-        con.execute("INSERT INTO suites VALUES(?,?,?)", (other["id"], 1, "[]"))
+        uid = uuid4().hex
+        con.execute(
+            "INSERT INTO jev_usage(id,document,batch,tokens,suggestions) VALUES(?,?,?,?,?)",
+            (
+                uid,
+                p["document"],
+                "abc",
+                51,
+                crypto.encrypt_json(
+                    storage.ctx_jev_usage(lib, uid, p["document"], "abc"), {}
+                ),
+            ),
+        )
+        con.execute(
+            "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
+            (
+                other["id"],
+                1,
+                crypto.encrypt_json(storage.ctx_suite(lib, other["id"], 1), []),
+            ),
+        )
     body = {"name": p["name"], "documents": 2, "interviews": 3}
     assert client.post(group + "/delete", json=body).status_code == 422
     body["confirm"] = True
@@ -641,9 +671,25 @@ def test_legacy_placement_source_and_conditional_checkbox(client):
     ]
     p = client.post(base + "/prepare", json={"revision": 1, "items": items}).json()
     with api.db() as db:
+        from studio import storage
+
+        crypto = api.crypto_for(db)
+        raw_info = db.execute(
+            "SELECT info FROM projects WHERE id=?", (p["document"],)
+        ).fetchone()["info"]
+        info_obj = crypto.decrypt_json(
+            storage.ctx_project(crypto.library_id, p["document"], "info"), raw_info
+        )
+        info_obj.pop("flatSource", None)
         db.execute(
-            "UPDATE projects SET info=json_remove(info,'$.flatSource') WHERE id=?",
-            (p["document"],),
+            "UPDATE projects SET info=? WHERE id=?",
+            (
+                crypto.encrypt_json(
+                    storage.ctx_project(crypto.library_id, p["document"], "info"),
+                    info_obj,
+                ),
+                p["document"],
+            ),
         )
     url = "/api/projects/" + p["id"]
     assert client.get(url).json()["flatSource"] == orig["id"]
@@ -734,20 +780,67 @@ def test_completed_dashboard_and_recipient_copy(client):
     assert client.get("/api/submissions").json() == entries[1:]
 
 
-def test_pre_dashboard_migration(client):
-    p = upload(client)
-    url = "/api/projects/" + p["id"]
-    link(client, url)
+def test_pre_dashboard_migration(tmp_path, monkeypatch):
+    import sqlite3
+
+    from studio import encrypt_cli
+    from studio.model import propose
+    from studio.pdf import inspect
+
+    legacy_home = tmp_path / "legacy_v1"
+    legacy_home.mkdir()
     original = Path("fixtures/fruits.pdf").read_bytes()
-    with api.db() as con:
-        con.execute("DROP INDEX submissions_by_time")
-        con.execute("ALTER TABLE invitations DROP COLUMN submitter")
-        con.execute("PRAGMA user_version=1")
-        con.execute(
-            "UPDATE invitations SET submitted=1234, pdf=?, issues=0, digest=NULL",
-            (original,),
+    info = inspect(original)
+    spec = propose(info).model_dump_json()
+    pid = "b" * 32
+    lid = "c" * 32
+    old = sqlite3.connect(legacy_home / "studio.sqlite")
+    old.executescript("""
+    CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, info TEXT, source BLOB);
+    CREATE TABLE workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL);
+    CREATE TABLE interviews(
+      id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+      document TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL,
+      UNIQUE(document, name COLLATE NOCASE));
+    CREATE TABLE revisions(project TEXT, rev INTEGER, spec TEXT, report TEXT, reviewer TEXT, approved TEXT,
+      created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(project, rev));
+    CREATE TABLE invitations(id TEXT PRIMARY KEY, interview TEXT, rev INTEGER, digest TEXT UNIQUE,
+      label TEXT, created REAL, expires REAL, session TEXT, revoked INTEGER DEFAULT 0, submitted REAL,
+      pdf BLOB, issues INTEGER);
+    PRAGMA user_version=1;
+    """)
+    old.execute("INSERT INTO workspaces VALUES(?,?)", (pid, "Fruit Form"))
+    old.execute(
+        "INSERT INTO projects VALUES(?,?,?,?)",
+        (pid, "fruits.pdf", json.dumps(info), original),
+    )
+    old.execute(
+        "INSERT INTO interviews VALUES(?,?,?,?)", (pid, pid, pid, "Main interview")
+    )
+    old.execute(
+        "INSERT INTO revisions(project,rev,spec) VALUES(?,1,?)", (pid, spec)
+    )
+    old.execute(
+        "INSERT INTO invitations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (lid, pid, 1, None, "Private only", 1000.0, 2000.0, "local", 0, 1234.0, original, 0),
+    )
+    old.commit()
+    old.close()
+
+    migrated_home = tmp_path / "migrated_v1"
+    encrypt_cli.migrate_library(
+        source_sqlite=legacy_home / "studio.sqlite", dest_home=migrated_home
+    )
+    encrypt_cli.verify_migration(
+        source_sqlite=legacy_home / "studio.sqlite", dest_home=migrated_home
+    )
+    monkeypatch.setattr(api, "HOME", migrated_home)
+    with TestClient(api.app, headers={"X-Docky": "local"}) as client:
+        login(client)
+        (record,) = client.get("/api/submissions").json()
+        assert record["submitted"] == 1234 and record["submitter"] is None
+        assert record["label"] == "Private only"
+        assert (
+            client.get("/api/projects/" + pid + "/links/" + record["id"] + "/pdf").content
+            == original
         )
-    (record,) = client.get("/api/submissions").json()
-    assert record["submitted"] == 1234 and record["submitter"] is None
-    assert record["label"] == "Private only"
-    assert client.get(url + "/links/" + record["id"] + "/pdf").content == original

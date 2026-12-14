@@ -1008,9 +1008,10 @@ function InterviewStudio({
                     <PackageOpen /> Export Docky ZIP
                   </a>
                   <p>
-                    Contains the blank template and automation rules. Import the
-                    ZIP into Docky to reuse it. Answers, test outputs and
-                    approval stay separate.
+                    Contains the blank template and automation rules without any
+                    encryption keys. Exported ZIPs and downloaded PDFs are
+                    readable outside Docky. Answers, test outputs and approval
+                    stay separate.
                   </p>
                   {!p.fields.some((f) => f.type === "choice") && (
                     <details>
