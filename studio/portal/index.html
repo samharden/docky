@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Complete your form · Docky</title>
+    <link rel="stylesheet" href="./form.css" />
+    <script defer src="./form.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="row">
+        <b><span class="mark">D</span> Docky</b><small>Single-use form</small>
+      </div>
+    </header>
+    <main>
+      <small id="step">OPENING FORM</small>
+      <h1 id="title">One moment…</h1>
+      <p id="intro"></p>
+      <p id="error" role="alert" hidden></p>
+      <form id="questions" hidden autocomplete="off">
+        <p id="feedback" hidden></p>
+        <div id="fields"></div>
+        <p>
+          Save to resume with the same link before it expires. Anyone with the
+          link can read saved answers until submission.
+        </p>
+        <button type="button" id="save">Save progress</button>
+        <span id="saved" role="status"></span>
+        <button class="primary" type="submit">Review answers →</button>
+      </form>
+      <section id="review" hidden>
+        <div class="row">
+          <button id="edit">Edit answers</button
+          ><select aria-label="Preview page" id="pages"></select>
+        </div>
+        <p id="status" role="status"></p>
+        <img id="preview" alt="Filled document preview" hidden />
+        <div id="summary"></div>
+        <form id="submit-form" autocomplete="off">
+          <label for="submitter">Your name *</label>
+          <input
+            id="submitter"
+            required
+            maxlength="100"
+            pattern=".*\S.*"
+            aria-describedby="name-note"
+          />
+          <small id="name-note"
+            >This tells the creator who submitted the form. It won’t add a name
+            or signature to the PDF.</small
+          >
+          <p>
+            Check every page before sending. After you submit, the link closes
+            and you can download your copy.
+          </p>
+          <button id="send" type="submit" class="primary" disabled>
+            Submit form
+          </button>
+        </form>
+      </section>
+      <section id="receipt" hidden>
+        <h2>Keep a copy</h2>
+        <p>
+          Download your completed PDF before closing or refreshing this page.
+          The link can only be used once.
+        </p>
+        <a id="download" class="primary" download="completed-form.pdf"
+          >Download my PDF</a
+        >
+      </section>
+      <p id="expiry"></p>
+    </main>
+  </body>
+</html>

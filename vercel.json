@@ -1,0 +1,12 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "fastapi",
+  "buildCommand": "npm --prefix web ci --include=dev --no-audit --no-fund && npm --prefix web run build",
+  "functions": {
+    "app.py": {
+      "maxDuration": 60,
+      "includeFiles": "{studio/**,fixtures/**,web/dist/**}",
+      "excludeFiles": "{web/node_modules/**,web/tests/**,tests/**,docs/**,outputs/**,.cache/**,.local/**}"
+    }
+  }
+}

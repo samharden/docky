@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+umask 077
+export UV_CACHE_DIR="$PWD/.cache/uv" npm_config_cache="$PWD/.cache/npm"
+uv sync --frozen --inexact --no-dev
+if [ ! -x web/node_modules/.bin/vite ] || ! cmp -s web/package-lock.json .cache/installed-lock; then
+ npm --prefix web ci --no-audit --no-fund
+ cp web/package-lock.json .cache/installed-lock
+fi
+npm --prefix web run build
+exec .venv/bin/python -m uvicorn studio.api:app --host 127.0.0.1 --port "${PORT:-8123}" --no-access-log

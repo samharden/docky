@@ -1,0 +1,179 @@
+# Docky
+
+Turn blank PDFs, scans and photos into reusable interviews. Create a packet, share it through one invitation and review completed documents in the studio. Docky runs locally with SQLite or on Vercel with Postgres. No Docker or API key is required.
+
+[Deploy from GitHub to Vercel](docs/VERCEL.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
+
+![Docky project library](docs/library.png)
+
+## Packet interviews
+
+1. Add at least two fillable PDFs to a project. For scans, use **Place fields → Create fillable copy** first.
+2. Open **PDFs & interviews → Build packet**. Pick one interview per document. Docky assembles copies in project order and leaves the source interviews intact.
+3. **Review matches** suggests sharing identical labels. Verify the person and meaning of each match. Choose **Ask separately** to keep both questions or pick an earlier compatible prompt. Conditional questions and their controllers stay independent. A shared answer is required if either original required it.
+4. **Create packet** opens a separate interview. You can edit it, test it and share one link for the entire set. Later changes to the originals do not alter the packet. Generate the combined PDF and individual files in **Interview** or **Submissions → Review**. A recipient gets the combined copy.
+
+## Branching and organization
+
+Use **Map fields → Edit mapping → Show this question** to select a controlling answer. Use checked or unchecked for boxes. Other answers support has an answer, equals, does not equal or contains. Comparisons ignore case and surrounding spaces. A blank answer does not satisfy a negative comparison. Nested rules are supported. Hidden answers are cleared and hidden required fields are skipped. Circular rules cannot be saved. Use native Docky packages for advanced conditions.
+
+**Organize with Jev** offers duplicate answers, section labels and conditional follow-ups. Preview each group of up to eight questions. Analysis is optional and uses your TypeSafe key. It sends the displayed question metadata and candidate prompts. It excludes answer values and PDF pages. Each analysis can incur charges. Select proposals and apply them in a new revision. Check all changes before sharing. The packet matcher and manual rule editor work without a key.
+
+**Pilot for fictional data only.** Use the Florida form as a regression fixture. Verify revision and suitability independently before any real use. Template approval in this app does not establish legal accuracy or make a document filing-ready.
+
+## Start locally
+
+Use macOS or another POSIX shell with uv, Node.js 24 and npm. From the Docky2 directory run
+
+```sh
+./start
+```
+
+Open [Docky](http://127.0.0.1:8123). Press Control-C in the terminal to stop. First launch needs network access for locked Python and npm downloads. The script uses Python 3.12, installs project dependencies, builds the UI, then serves on IPv4 loopback. Use `PORT` or `DOCKY_HOME` to change the port or storage directory. The local workspace button lists backend versions. For a diagnostic including two actual renders, run `.venv/bin/python -m studio.doctor` after setup.
+
+## Projects, PDFs and interviews
+
+![Two PDFs and three interviews in a project](docs/project-files.png)
+
+- **Create a project.** Choose or drop one or more blank PDFs or Docky packages together. Each file gets a separate document and a main interview. The 12 MiB limit applies to each file. If a batch contains an invalid file, Docky keeps successful imports and lists the failures.
+- **Rename a project.** Use the pencil beside its name in the library or in **PDFs & interviews**. PDF display names and interview names also have pencils. Renaming leaves the source file, revision history, test results and approval unchanged.
+- **Delete a project.** Select the trash icon beside the project in the library. Check its name and counts before confirming. Deletion removes its saved layouts, PDFs, interviews, revisions, reports, suggestions and submissions from Docky. All associated magic links stop working. Downloaded files and anonymous usage totals remain. There is no undo.
+- **Add a PDF.** Open the project, choose **PDFs & interviews** or the folder in the header, then choose **Add PDFs**. You can also drop files onto the document list.
+- **Create another interview.** Choose **New interview** on the relevant PDF. Start from its original fields or copy an existing mapping for that PDF. Copies get their own draft revision 1, with no answers, custom test scenarios, results or approvals. Built-in examples remain available for recognized forms. Give each interview for a PDF a distinct name.
+- **Switch interviews.** Select an interview under its PDF. Within one open project, the browser keeps separate in-progress answers and views for each interview. Leaving for the library or reloading clears those in-memory sessions. **New matter** clears only the current interview. Each interview generates and exports its own document. Sharing answers across a packet of PDFs is outside this release.
+
+The first launch after upgrading groups each existing automation under its original project name. Existing project links still open their original interviews. Projects with matching names stay separate. [Phone layout](docs/project-mobile.png)
+
+## Flat forms, photos and scanned PDFs
+
+Try **Flat visitor form** or **Scanned visitor form** in the library. They are blank versions of the same fictional example. You can also drop a PDF, JPG or PNG into a project. An image becomes a one-page PDF. Use a straight, well-lit scan with visible page edges. Remove any personal information before import.
+
+1. A PDF without widgets opens **Place fields**. Choose **Find fields on page** on each page you want to scan. Docky looks for writing lines, including closely spaced rows, small square boxes and empty parentheses or brackets. It reads embedded text when present and runs local English Tesseract OCR on image pages. An unavailable OCR engine leaves manual labeling available. On macOS, install Tesseract with `brew install tesseract` if needed.
+2. Review every suggestion. Edit the label or type, drag to move, resize with the corner handle, or delete it. Choose **Text** or **Checkbox** and click or drag on the page to add a missing field. Use **Select** to scroll a zoomed page on touchscreens. Leave signatures for manual signing.
+3. **Create fillable copy** remembers the current layout on the original and makes a separate fillable PDF with an interview in the same project. Unsaved placement edits are discarded when you leave. Reopen the original to revise the layout and make another copy. Existing interviews keep their own destinations.
+4. On the new copy, confirm flagged roles, edit any question labels and try **Interview**. The copy supports live preview, Smart mapping, scenario checks, sharing and export. Field labels entered during placement become PDF tooltips and can be included when you opt in to Jev.
+
+**Revisit placements.** From **Map fields**, select a question and choose **Change field type**, or choose **Edit placements** above the list. This opens the Docky-created copy’s layout on the original flat page. You can select Text, Date, Email, Phone, Currency, Number or Checkbox. Check the position and size after changing a checkbox. Split multiline groups before converting their individual lines. For date or other format changes to an existing text field, **Edit mapping → Answer type** also works in place.
+
+Choose **Cancel changes** to return to the current mapping or **Save revised copy** to open a separate draft in the same project. It keeps the current interview’s question wording, groups, required settings and compatible bindings. Different types on formerly linked fields split into separate questions for review. Remove dependent visibility rules before converting their controlling checkbox. Answers, tests, approvals and magic links remain on the previous copy. This editor requires the original flat PDF and a matching layout in the project. Imported PDFs with native widgets retain their existing PDF controls.
+
+**Multiline answers.** Docky groups consecutive writing lines into one question when it finds a shared right edge and no intervening prompt. Select a group to adjust individual lines or choose **Split lines**. To combine separate fields, select the first text field and choose **Join with a line below**. The first label becomes the question. Use **Undo** to reverse a change. Groups stay on one page and support up to 80 lines each. Docky preserves line breaks, wraps to each printed width, and asks you to shorten an answer if it would be clipped. Fill these forms in Docky or through a magic link. Other PDF editors may reflow the text across the full rectangle when you edit the field.
+
+**Find fields with Jev** runs the local detector and asks Jev to review each candidate and look for up to eight additional areas on one page. Choose **Send page to Jev** to send the full preview image and local coordinates to TypeSafe using your saved key. This can incur a charge. Only use public blank forms. Select the suggestions you want, then choose **Add selected**. Uncertain and newly located fields start unchecked. Existing placements are skipped. Run this first on an empty page to review all candidates.
+
+If a field is missing, choose **Locate with Jev** and describe one target, such as “Fax number under Other party.” This optional [experimental image feature](https://docs.typesafe.ai/images) uses the same TypeSafe key as Smart mapping. Use public blank forms only. **Send page to Jev** sends the entire previewed page image and description to TypeSafe for a potentially billable lookup. Review the proposed position, confidence and estimated cost, then choose **Add suggested field** if the placement looks right.
+
+Detection is approximate. Dense pages, handwriting, faint lines, skew, decorations and tables can produce extra boxes, clipped labels or gaps. Up to 120 suggestions are returned per page and 500 placements, including individual writing lines, are supported per document. The placement editor handles single-line text, grouped lines and checkboxes on documents without native fields. It does not combine manual placement with existing PDF widgets.
+
+![Local field placement on a scan](docs/placement.png)
+
+## Single-use interview links
+
+Open an interview, resolve mapping blockers and choose **Share**. The pilot allows sharing a draft for testing. Review the page contents before sharing. A recipient sees the interview title, active questions and filled page previews. Use only public blank templates and fictional answers.
+
+- **Local test** works on the same computer. Choose **Create test link** and **Test in new tab**. This does not start a tunnel.
+- **Internet link** starts an optional [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) to an isolated recipient service on a separate loopback port. The cloudflared executable must be on PATH or at `.cache/cloudflared`. For a fresh installation on macOS, use `brew install cloudflared`. Quick Tunnels are temporary development connections. Form pages and answers travel through Cloudflare. Keep Docky running and the computer awake. Restarting the server ends those internet links. Never point a tunnel at the studio on port 8123.
+- Set an expiration from one hour to seven days. Optional notes are private to the editor. Copy the link while it is displayed. Anyone with the full URL can use the invitation. A single submission closes it. This provides no identity verification. Each invitation stays with the revision it was created for, even if you edit the questions afterward.
+- The recipient completes the interview, reviews the PDF, enters their name and selects **Submit form**. The name identifies the sender in the dashboard. It is self-reported and does not sign or modify the PDF. **Download my PDF** saves the same PDF sent to the creator. Download before leaving or refreshing the confirmation screen. The link stays closed. Choose **Save progress** to store answers and resume with the same link before expiry. Unsaved edits disappear on reload. Anyone holding this link can read saved responses. Submission and revocation clear the draft. Expired links cannot be reopened. Expired draft records are cleared when the owner opens the interview’s share list. In **Share → Links & submissions**, download the resulting PDF and inspect any layout warnings. Each submission is stored separately on this device. Revoke an unused link there, or use **Stop internet sharing** to revoke every active internet link across the studio. After the last submission, automatic shutdown allows up to about two minutes for the PDF to transfer.
+- Automated tests use a separate database, a loopback recipient server and a simulated tunnel. Live internet access was left untested. The local studio has no login or built-in database encryption. This is a demonstration workflow, unsuitable for confidential client forms.
+
+[Share dialog](docs/share.png) · [Recipient on mobile](docs/recipient.png)
+
+## Submissions
+
+Open [Submissions](http://127.0.0.1:8123/#submissions) in the library to see completed magic-link forms across projects. Each row shows the submitter, any private invitation note, project, document, interview, revision, local submission date and time, and any layout warnings. Older submissions show **Name not recorded**. Choose **PDF** to download the saved document.
+
+Search by name, form or note, filter by project, or switch the sort order. The list refreshes every 15 seconds while visible. You can also refresh it manually. Deleting a project removes its submissions. The recipient service has no access to this dashboard.
+
+Choose **Review** to inspect pages, save corrected answers and download the original or corrected PDF. For submissions received before answer storage was introduced, only the PDF exists. **Request changes** creates a new 24-hour link on the same interview revision. It contains your instructions and the latest saved answers if available. Copy the URL and send it to the intended recipient yourself. A newer request, a correction or approval cancels an outstanding request. A resubmission creates a separate record and locks its predecessor as revised. **Approve submission** locks a completed record. Template approval remains separate.
+
+## Smart mapping
+
+Choose **Map fields → Smart mapping** on a public blank PDF. **Use local suggestions** runs built-in rules without a key or external request. You can also set the answer type directly in **Edit mapping**.
+
+1. For optional Jev suggestions, open [AI settings](http://127.0.0.1:8123/#settings) from the library or Smart mapping. Enter a [TypeSafe API key](https://console.typesafe.ai/keys), select **Save key**, then **Test connection**. This makes a small billable request with a synthetic field. The key stays in an unencrypted owner-only file at `.local/jev.key` or inside the configured `DOCKY_HOME`. Use **Remove key** to delete that file. This does not revoke the key at TypeSafe.
+2. Check **Preview field data to be sent** and the estimate before selecting **Analyze with Jev**. Only the listed source metadata, including nearby printed text, plus classification instructions and fixed choices are sent to TypeSafe. Names, tooltips and printed text can be sensitive even in empty fields. Use public blank forms only. Docky excludes PDF bytes, project names, interview label edits, answers and test scenarios.
+3. [Jev Choice](https://docs.typesafe.ai/primitives/choice.md) selects from source labels, local wording templates and answer types. Role and similarity hints help you check repeated fields. Confidence shows the lower of the label and type scores when both are present. It is a review aid and cannot establish correctness. Low confidence, conflicting linked predictions and review flags appear under **Needs attention**.
+4. Accept, edit or reject suggestions. Editing selects a change. **Apply** creates a new revision of the current interview and clears its draft answers. Unselected items, bindings, visibility, required settings and review flags are preserved. Rejecting an item excludes it from this save. Reopening the review shows saved predictions again. Review flagged roles separately and rerun your tests.
+5. Docky supports text, date, phone, email, currency and number inputs on PDF text fields. Dates render as MM/DD/YYYY. Currency accepts optional dollar signs and commas and preserves the entered formatting. Printed checkboxes and multiple-choice options stay fixed. The experimental docassemble export treats formatted text inputs as ordinary text.
+
+For standalone checkboxes with generic names and no useful tooltip, Docky looks for a single printed line immediately to the right, stopping at the next field. These suggestions show **Printed on PDF**. Verify the wording on the original page, especially for opt-outs, short replies and wrapped text. Existing uploads can use **Review cached results** or **Use local suggestions** to review recovered captions without paying for another request. Applying changes is still a separate step.
+
+Jev runs in batches of up to eight supported fields. Completed results and usage are cached in the local database for all interviews on that PDF. Reopen Smart mapping to resume an interrupted run. Removing the key leaves saved results available. Uploading another copy creates a separate document.
+
+The estimate uses the serialized request length divided by 3.5. Recorded costs use input token counts from successful responses and a fixed [TypeSafe rate](https://typesafe.ai/pricing) of $0.042 per million input tokens. Check your account for actual billing, including failed or interrupted calls. With the current templates the Florida sample estimates about $0.0012 and blank 680-001 AB about $0.0045. The latter has 177 supported fields and four reserved signatures. Automated tests simulate provider responses and cannot establish live model quality.
+
+## Reproduce the repair
+
+1. Choose **Florida Family Law Form 12.915** or upload [the same PDF](fixtures/12.915.pdf). Confirm the petitioner role. Click the three destinations under the legal name question to navigate between pages. The signature line is untouched.
+2. Open **Tests** and choose **Simulate stale name**. This creates a faulty revision and generates two real PDFs. On page 4 the printed name reads Taylor Prior. Alex Example is expected in the first case. Export and regular interviews are blocked on the faulty revision.
+3. Inspect the proposed change. Choose **Apply repair & rerun**. Check both generated documents and expand **Stored PDF values**. Alex uses mail. Robin uses email. Both use the synthetic service date 07/08/2026. The seven populated fields are a narrow exercise. Check every page before review.
+4. In **Interview**, try a sample, review answers and generate. Edit the name, regenerate, and check all three occurrences. Start a new matter for an empty answer set. The nonlawyer follow-ups are hidden until the assistance box is checked.
+5. In **Export**, download the test report and individual sample PDF separately. Record a fictional reviewer and approve the current revision. Download the Docky ZIP. Choose the logo and import the ZIP to create a new draft with the original PDF and rules. Recheck and approve it independently. Existing review and reports remain attached to the previous project.
+6. Edit a mapping, group, label, order or condition. Saving creates a new draft. Previous approval never carries over. If a report existed, the UI attempts fresh tests. Undo or restore a historical revision to create another draft.
+
+[Designer](docs/designer.png) · [Failure and repair](docs/stale.png) · [Phone layout](docs/phone.png)
+
+## Live interview preview
+
+The left page follows the answer you just edited. Text refreshes on Tab, clicking away or a short pause. Checkboxes and choices refresh on change. A purple outline identifies the updated locations. Choose another page to inspect repeated values. On a narrow screen, use **PDF** to see the latest page and **Panel** to return.
+
+Draft previews use the same PDF filling routine as generation. Only the requested page is shown. Incomplete required answers are allowed during preview. The preview endpoint runs locally in memory and never saves the answers, changes a review or overwrites an output. **Generate PDF** still runs full checks and saves the resulting document. Refreshing the browser discards unsaved interview answers.
+
+[Live preview example](docs/live-preview.png)
+
+## Other forms
+
+Try **Favorite fruits** for an unrelated four-field interview. For another blank form, upload it, inspect all field destinations, resolve flagged roles and give a reason for blanks. Open **Tests → Add two scenarios**. Supply distinct fictional answers and type the expected document values by source field independently. Empty entries assert blank or unchecked. Scenario data is stored separately from the rules. Custom tests stay local, so recreate them after importing a reusable package. Built-in scenarios come from the exact source hash.
+
+Native support includes single-line text, simple checkboxes, repeated locations for the same AcroForm field, and paired choices with distinct export states. The mapper counts logical fields once and shows every location. Select **Review flagged questions** to check inferred roles and labels before interviewing. Digital signature fields are reserved for manual signing. Some PDFs use Yes and No internally for printed Male and Female choices. Docky proposes those labels when it detects them beside the corresponding boxes and requires review.
+
+Different fields with identical fully qualified names, ambiguous choice groups, rotated native widgets, protected files, forms with defaults or actions, and some unusual fonts are unsupported or rejected. Unsupported fields need a decision. Flat files open the field placement editor. DOCX, shared accounts and permanent hosting are outside this pilot.
+
+## Verification
+
+Tested on Apple silicon macOS with uv 0.13.13, Python 3.12.3, FastAPI 0.168.0, pypdf 7.3.1, pypdfium2 5.15.2, Pillow 13.0.0, ReportLab 5.1.3, Node 26.12.1 and npm 11.20.0. See [uv.lock](uv.lock) and [package-lock.json](web/package-lock.json).
+
+```sh
+UV_CACHE_DIR="$PWD/.cache/uv" uv sync --frozen
+.venv/bin/ruff check studio tests
+.venv/bin/python -m pytest -q
+.venv/bin/python -m studio.doctor
+npm --prefix web run build
+DOCKY_HOME="$PWD/.cache/browser-test" PORT=8124 ./start
+```
+
+In a second terminal with Google Chrome installed, run `npm --prefix web test`. This uses a temporary browser profile against port 8124 and creates synthetic projects. Use a separate data directory from the normal studio.
+
+Backend tests cover packet assembly, branching, saved drafts, review, submission history, recipient downloads, placement revisions, multiline rendering, whole-page AI review, deletion, form placement, scans, photos, link scope, expiration, revocation, concurrent submissions, key handling, request privacy, response validation, caching, answer formats, stale output, repair, form classification, approval invalidation, hidden answers, layout stress, independent custom cases, draft preview parity with saved output, and reimport of both example packages into empty SQLite stores. Browser tests cover the submissions dashboard, PDF download parity, field type changes, multiline interviews, project deletion, court form placement, simulated visual lookup, scan-to-PDF submission, field drawing and resizing, simulated Jev analysis, retries, offline suggestions, project management, independent interviews, upload, generated PDF inspection, repair, editing, export, and a 390 × 844 viewport. This is a browser emulation on a Mac.
+
+The PDF worker fills using pypdf. It reopens the bytes, checks stored field values and checkbox appearance states, and uses PDFium to compare populated widget crops with the original. The independent expected values for both built-in examples live in [scenarios.py](studio/scenarios.py). A visible pixel change cannot prove every character rendered. Overflow checks use approximate Helvetica widths and field limits. Inspect the actual pages for clipping and missing glyphs.
+
+For the optional court form test, set `DOCKY_FLAT_COURT` to the path of the one-page blank Notice of Filing Child Support Guidelines Worksheet (04/22). The expected result is 21 text fields and four service checkboxes.
+
+The optional multiline test uses `DOCKY_MULTILINE` with a local copy of the blank three-page supplemental petition for modification of child support (11/15). Page 2 should have two paragraphs of nine and four lines, plus four checkboxes.
+
+The grouped-field regression uses a synthetic PDF assembled from blank fixture widgets. The optional browser check for blank form 680-001 AB uses an external path. Set `DOCKY_BLANK_AB` to the full path before running Playwright against disposable storage. The form is excluded from this distribution. The tested copy had 181 logical fields in 236 locations on three pages, including four repeated text fields, 47 paired choices and four signature fields. Interview testing used fictional answers only.
+
+**Next case to address** — separate field objects sharing an identical fully qualified name require manual disambiguation. The importer rejects them to avoid assigning answers to unrelated fields.
+
+## Optional docassemble draft
+
+For forms without grouped choices, expand **Experimental docassemble export** after local approval. Forms with grouped choices use the native Docky ZIP only. This separate source ZIP targets docassemble.base 1.10.21. It emits native YAML and the blank template, with a restricted label character set. Its interview uses a single question screen. The local UI, approval state, tests and overflow checks are not part of that interview. The generated example passed YAML and TOML parsing and a wheel build. To repeat with an exported ZIP from this app, extract it into a new directory and run `uv build <directory> --wheel`. Inspect the wheel with `unzip -l <wheel>`.
+
+**Live docassemble installation, browser sessions, Weaver integration and runtime equivalence remain unverified.** Do not promote this experimental package on the strength of local test results.
+
+## Storage and boundaries
+
+In local mode, SQLite in `.local/studio.sqlite` stores saved drafts, submitted answers, corrections, review decisions, imported PDFs, saved layouts, invitation hashes, submitter names, submission times, submitted PDFs, mapping history, test data, review names, reports and generated PDFs. The latest output per revision and kind is retained. New matter clears the UI and always starts from the blank source. It does not securely erase previously generated files. The reusable ZIP includes only the source and automation metadata. Never use prior matters as source PDFs or include identifying data in author labels.
+
+Local mode has no authentication, built-in encryption at rest, secure deletion or multiuser isolation. Keep it on loopback. See the [hosted setup](docs/VERCEL.md) for Vercel storage and access controls. Processing uses a separate worker process with a 25-second timeout and a 12 MiB file cap, 40 pages and 500 widgets. This is not a security sandbox. Only open trusted public blank forms and trusted Docky packages.
+
+## License
+
+Docky’s original code and documentation are available under the [MIT license](LICENSE). Third-party forms and dependencies retain their own terms. The fictional visitor examples are Docky fixtures.
+
+## Fixture provenance
+
+- [Florida Courts 12.915](https://flcourts-media.flcourts.gov/content/download/685859/file_pdf/915.pdf), 08/23 research copy. SHA-256 `3aa758df4959b85af544747d6511cb736c98dbc435903d062aa1505339862a93`. Page counts 0, 0, 17, 26. A changed hash gets generic intake.
+- [Official Favorite Fruits](https://github.com/jhpyle/docassemble/blob/1313b8db4cb899a096768e7e9e36348fa91097be/docassemble_demo/docassemble/demo/data/templates/Official_Favorite_Fruits.pdf) from docassemble.demo under its [MIT license](fixtures/fruits-LICENSE.txt).

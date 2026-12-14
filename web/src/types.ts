@@ -1,0 +1,219 @@
+export type Format =
+  "text" | "email" | "date" | "number" | "currency" | "phone";
+export type Question = {
+  id: string;
+  prompt: string;
+  format: Format;
+  type: "text" | "check" | "choice";
+  group: string;
+  required: boolean;
+  when: string;
+  operator?:
+    "checked" | "unchecked" | "answered" | "equals" | "not_equals" | "contains";
+  match?: string;
+  review: boolean;
+};
+export type Binding = { question: string; reason?: string };
+export type Spec = {
+  questions: Question[];
+  bindings: Record<string, Binding>;
+  role: string;
+};
+export type Field = {
+  id: string;
+  name: string;
+  label: string;
+  type: string;
+  page: number;
+  box: number[];
+  rows?: number[][];
+  near: string;
+  exports: string[];
+  options?: Record<string, string>;
+  locations?: { page: number; box: number[]; option?: string }[];
+  option?: string;
+  locationId?: string;
+};
+export type Answers = Record<string, string | boolean>;
+export type Scenario = { name: string; answers: Answers; expected?: Answers };
+export type Output = {
+  pdf: string;
+  stored: Answers;
+  issues: {
+    id: string;
+    field: string;
+    page: number;
+    question: string;
+    actual: string | boolean;
+    expected: string | boolean;
+    reason: string;
+    suggestion: string;
+  }[];
+};
+export type Report = {
+  passed: boolean;
+  revision: number;
+  cases: (Scenario & Output)[];
+};
+export type Placement = {
+  origin?: string;
+  lines?: number[][];
+  page: number;
+  type: Format | "check";
+  box: number[];
+  label: string;
+};
+export type Part = { name: string; start: number; end: number };
+export type Project = {
+  parts?: Part[];
+  flatSource?: string | null;
+  layout: Placement[];
+  workspace: string;
+  document: string;
+  documentName: string;
+  interviewName: string;
+  id: string;
+  name: string;
+  revision: number;
+  hash: string;
+  fields: Field[];
+  pages: number[];
+  spec: Spec;
+  florida: boolean;
+  custom: boolean;
+  scenarios: Scenario[];
+  blockers: string[];
+  report: Report | null;
+  reviewer: string;
+  approved: string;
+  history: { rev: number; created: string; reviewer: string }[];
+};
+export type Summary = {
+  id: string;
+  name: string;
+  documents: number;
+  interviews: number;
+  approved: number;
+  created: string;
+};
+export type DocumentEntry = {
+  packet?: boolean;
+  id: string;
+  name: string;
+  pages: number;
+  fields: number;
+  interviews: {
+    id: string;
+    name: string;
+    rev: number;
+    approved: string | null;
+  }[];
+};
+export type Workspace = {
+  id: string;
+  name: string;
+  documents: DocumentEntry[];
+};
+export type InterviewSession = {
+  revision: number;
+  answers: Answers;
+  tab: number;
+  page: number;
+  review: boolean;
+  result?: Output;
+};
+export async function api<T>(
+  url: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const form = body instanceof FormData;
+  const r = await fetch(
+    "/api/" + url,
+    body
+      ? {
+          signal,
+          method: "POST",
+          headers: {
+            "X-Docky": "local",
+            ...(form ? {} : { "Content-Type": "application/json" }),
+          },
+          body: form ? body : JSON.stringify(body),
+        }
+      : {},
+  );
+  if (!r.ok) {
+    const error = await r.json().catch(() => ({}));
+    throw new Error(
+      typeof error.detail === "string"
+        ? error.detail
+        : "Could not complete that action. Check your entries and try again.",
+    );
+  }
+  return r.json();
+}
+export function show(v: string | boolean) {
+  return typeof v === "boolean" ? (v ? "Checked" : "Unchecked") : v || "Blank";
+}
+
+export function locations(f: Field): Field[] {
+  return (f.rows?.map((box) => ({ box })) ?? f.locations ?? [f]).map(
+    (spot, i) => ({
+      ...f,
+      ...spot,
+      locationId: f.id + "-" + i,
+    }),
+  );
+}
+
+export function rowsOf(field: Placement) {
+  return [field.box, ...(field.lines ?? [])];
+}
+export function intersects(first: Placement, second: Placement) {
+  return (
+    first.page === second.page &&
+    rowsOf(first).some(([x, y, w, h]) =>
+      rowsOf(second).some(
+        ([a, b, c, d]) =>
+          Math.min(x + w, a + c) > Math.max(x, a) &&
+          Math.min(y + h, b + d) > Math.max(y, b),
+      ),
+    )
+  );
+}
+
+export function visibleIds(questions: Question[], answers: Answers) {
+  const map = new Map(questions.map((q) => [q.id, q]));
+  const memo = new Map<string, boolean>();
+  function visible(q: Question): boolean {
+    if (memo.has(q.id)) return memo.get(q.id)!;
+    memo.set(q.id, false);
+    const v = answers[q.when],
+      t = String(v || "")
+        .trim()
+        .toLowerCase(),
+      m = (q.match || "").trim().toLowerCase();
+    const parent = map.get(q.when);
+    const ok =
+      !q.when ||
+      (!!parent &&
+        visible(parent) &&
+        {
+          checked: v === true,
+          unchecked: v !== true,
+          answered: !!t,
+          equals: t === m,
+          not_equals: !!t && t !== m,
+          contains: t.includes(m),
+        }[q.operator ?? "checked"]);
+    memo.set(q.id, ok);
+    return ok;
+  }
+  return new Set(questions.filter(visible).map((q) => q.id));
+}
+export function activeAnswers(questions: Question[], answers: Answers) {
+  const active = visibleIds(questions, answers);
+  return Object.fromEntries(
+    Object.entries(answers).filter(([k]) => active.has(k)),
+  );
+}
