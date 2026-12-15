@@ -21,6 +21,7 @@ from reportlab.pdfbase.pdfmetrics import stringWidth
 from reportlab.pdfgen.canvas import Canvas
 
 from .model import FL, Spec, resolve
+from .presets import detect_jurisdiction
 from .scenarios import scenarios
 
 
@@ -216,12 +217,15 @@ def inspect(data):
         raise FormError("Use a simple AcroForm without actions, attachments or XFA.")
     doc = pdfium.PdfDocument(data)
     fields, pages, seen = [], [], {}
+    header_samples = []
     total = 0
     for number, page in enumerate(reader.pages, 1):
         width, height = page.cropbox.width, page.cropbox.height
         if page.rotation or min(width, height) < 5 or max(width, height) > 1800:
             raise FormError("Use standard, unrotated pages up to 25 inches.")
         tp = doc[number - 1].get_textpage()
+        if number <= 4:
+            header_samples.append(tp.get_text_range()[:2000])
         count = 0
         spots, unnamed_boxes = [], []
         for w, field in widgets(page):
@@ -347,11 +351,13 @@ def inspect(data):
         pages.append(count)
     for f in fields:
         group_choices(f)
+    jurisdiction = detect_jurisdiction("\n".join(header_samples))
     return {
         "fields": fields,
         "pages": pages,
         "hash": hashlib.sha256(data).hexdigest(),
         "checkboxCaptions": True,
+        **({"jurisdiction": jurisdiction} if jurisdiction else {}),
     }
 
 

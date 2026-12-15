@@ -123,10 +123,15 @@ async function openForm() {
         el("fields").append(section);
       }
       const label = text("label", q.prompt + (q.required ? " *" : ""));
+      const hasOptions = Array.isArray(q.options) && q.options.length > 0;
       const input = document.createElement(
-        q.type === "choice" ? "select" : q.multiline ? "textarea" : "input",
+        q.type === "choice" || hasOptions
+          ? "select"
+          : q.multiline
+            ? "textarea"
+            : "input",
       );
-      if (q.type === "choice") {
+      if (q.type === "choice" || hasOptions) {
         input.add(new Option("Select an option", ""));
         for (const value of q.options) input.add(new Option(value, value));
       } else if (q.type === "check") {

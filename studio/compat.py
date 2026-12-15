@@ -23,7 +23,9 @@ def package(state, source, license_text):
     module = "docky" + state["hash"][:12]
     path = f"docassemble/{module}/"
     questions = {q.id: q for q in spec.questions}
-    if any(f["type"] == "choice" for f in state["fields"]):
+    if any(f["type"] == "choice" for f in state["fields"]) or any(
+        q.type == "choice" for q in spec.questions
+    ):
         raise ValueError("Grouped choices currently require Docky export.")
     if any(
         q.when and (q.operator != "checked" or questions[q.when].when)

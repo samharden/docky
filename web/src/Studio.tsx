@@ -37,6 +37,7 @@ import {
   type Output,
   type Project,
   type Placement,
+  type Question,
   type Report,
   type Spec,
 } from "./types";
@@ -44,6 +45,7 @@ import { useLivePreview } from "./useLivePreview";
 import { FieldDesigner } from "./FieldDesigner";
 import { Share } from "./Share";
 import { Mapper } from "./Mapper";
+import { questionOptions, usePresets } from "./presets";
 
 const tabs = [
   ["Map fields", Workflow],
@@ -78,6 +80,7 @@ function InterviewStudio({
   }>();
   const [destination, setDestination] = useState("");
   const [p, setP] = useState(initial);
+  const presets = usePresets();
   const stored = sessions.get(initial.id);
   const session = stored?.revision === initial.revision ? stored : undefined;
   const [tab, setTab] = useState(session?.tab ?? 0);
@@ -120,6 +123,7 @@ function InterviewStudio({
   }, [sessions, p.id, p.revision, answers, tab, page, review, result]);
   const fields = (key: string) =>
     p.fields.filter((f) => spec.bindings[f.id].question === key);
+  const optionsFor = (q: Question) => questionOptions(q, fields(q.id), presets);
   function select(key: string, field?: Field) {
     setSelected(key);
     const target = field || fields(key)[0];
@@ -670,10 +674,10 @@ function InterviewStudio({
                           <label className={q.type}>
                             {q.prompt}
                             {q.required ? " *" : ""}
-                            {q.type === "choice" ? (
+                            {q.type === "choice" || optionsFor(q).length > 0 ? (
                               <Choice
                                 required={q.required}
-                                options={fields(q.id)[0]?.options}
+                                options={optionsFor(q)}
                                 value={answers[q.id]}
                                 change={(v) =>
                                   draft.edit(q.id, { ...answers, [q.id]: v })
@@ -1122,6 +1126,7 @@ function ScenarioEditor({
         })),
   );
   const [index, setIndex] = useState(0);
+  const presets = usePresets();
   const row = examples[index];
   const save = () => update(structuredClone(examples));
   function input(
@@ -1129,15 +1134,16 @@ function ScenarioEditor({
     key: string,
     label: string,
     type: string,
-    options?: Field["options"],
+    options?: Field["options"] | string[],
     multiline = false,
   ) {
+    const list = Array.isArray(options) ? options : Object.keys(options ?? {});
     return (
       <label className={type} key={key}>
         {label}
-        {type === "choice" ? (
+        {type === "choice" || list.length > 0 ? (
           <Choice
-            options={options}
+            options={list}
             value={values[key]}
             change={(v) => {
               values[key] = v;
@@ -1209,8 +1215,11 @@ function ScenarioEditor({
             q.id,
             q.prompt,
             q.type,
-            p.fields.find((f) => p.spec.bindings[f.id].question === q.id)
-              ?.options,
+            questionOptions(
+              q,
+              p.fields.filter((f) => p.spec.bindings[f.id].question === q.id),
+              presets,
+            ),
             q.format === "text" &&
               p.fields
                 .filter((f) => p.spec.bindings[f.id].question === q.id)
@@ -1262,11 +1271,12 @@ function Choice({
   change,
   required,
 }: {
-  options?: Field["options"];
+  options?: Field["options"] | string[];
   value?: string | boolean;
   change: (val: string) => void;
   required?: boolean;
 }) {
+  const list = Array.isArray(options) ? options : Object.keys(options ?? {});
   return (
     <select
       required={required}
@@ -1274,7 +1284,7 @@ function Choice({
       onChange={(e) => change(e.target.value)}
     >
       <option value="">Leave blank</option>
-      {Object.keys(options ?? {}).map((option) => (
+      {list.map((option) => (
         <option key={option} value={option}>
           {option}
         </option>

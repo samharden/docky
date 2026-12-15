@@ -6,10 +6,13 @@ import {
   Check,
   ChevronRight,
   Link2,
+  ListChecks,
   Pencil,
+  Plus,
   ScanLine,
   Search,
   SquareCheckBig,
+  Trash2,
   Type,
   X,
   AlertTriangle,
@@ -22,8 +25,234 @@ import {
   type Spec,
 } from "./types";
 
-import { Organize } from "./Organize";
+import { Modal } from "./AISettings";
+import { Organize, useOrganizer } from "./Organize";
+import {
+  parseCustomOptions,
+  presetLabel,
+  questionOptions,
+  usePresets,
+  validateCustomOptions,
+  type PresetCatalog,
+} from "./presets";
 import { SmartMapping, FormatSelect, types } from "./SmartMapping";
+
+function PresetSelect({
+  ariaLabel,
+  value,
+  allowFreeText,
+  jurisdiction,
+  catalog,
+  onChange,
+}: {
+  ariaLabel: string;
+  value: string;
+  allowFreeText: boolean;
+  jurisdiction?: string;
+  catalog?: PresetCatalog;
+  onChange: (next: string) => void;
+}) {
+  const presets = catalog?.presets ?? [];
+  const suggested = jurisdiction
+    ? presets.filter(
+        (item) =>
+          item.state === jurisdiction ||
+          (jurisdiction === "FL" && item.id === "fl_circuits"),
+      )
+    : [];
+  const groups = ["General", "Court", "Counties by state"];
+  return (
+    <select
+      aria-label={ariaLabel}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    >
+      {allowFreeText && <option value="">Free text (no preset list)</option>}
+      <option value="__custom__">Custom multiple-choice options</option>
+      {suggested.length > 0 && (
+        <optgroup label={`Suggested (${jurisdiction})`}>
+          {suggested.map((item) => (
+            <option key={"sug-" + item.id} value={item.id}>
+              {item.label} ({item.count})
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {groups.map((group) => {
+        const items = presets.filter((item) => item.group === group);
+        if (!items.length) return null;
+        return (
+          <optgroup key={group} label={group}>
+            {items.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.label} ({item.count})
+              </option>
+            ))}
+          </optgroup>
+        );
+      })}
+    </select>
+  );
+}
+
+function AddChoiceModal({
+  p,
+  defaultGroup,
+  catalog,
+  save,
+  select,
+  close,
+}: {
+  p: Project;
+  defaultGroup: string;
+  catalog?: PresetCatalog;
+  save: (s: Spec) => void;
+  select: (key: string) => void;
+  close: () => void;
+}) {
+  const [prompt, setPrompt] = useState("");
+  const [group, setGroup] = useState(defaultGroup);
+  const [source, setSource] = useState("__custom__");
+  const [rawOptions, setRawOptions] = useState("");
+  const [required, setRequired] = useState(false);
+
+  const parsed = parseCustomOptions(rawOptions);
+  const optionError =
+    source === "__custom__" ? validateCustomOptions(parsed) : "";
+  const presetItems =
+    source && source !== "__custom__" ? (catalog?.options[source] ?? []) : [];
+  const valid =
+    prompt.trim().length > 0 &&
+    group.trim().length > 0 &&
+    (source === "__custom__" ? !optionError : presetItems.length > 0);
+
+  return (
+    <Modal title="Add multiple-choice question" close={close}>
+      <form
+        className="ai-body choice-modal"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!valid) return;
+          const next = structuredClone(p.spec);
+          const id = "q_" + crypto.randomUUID().replaceAll("-", "");
+          next.questions.push({
+            id,
+            prompt: prompt.trim(),
+            group: group.trim(),
+            type: "choice",
+            format: "text",
+            preset: source === "__custom__" ? "" : source,
+            options: source === "__custom__" ? parsed : [],
+            required,
+            when: "",
+            review: false,
+          });
+          close();
+          save(next);
+          select(id);
+        }}
+      >
+        <p>
+          Create a custom dropdown question for intake or conditional branching
+          (for example, delivery method, filing role, or a state county list).
+        </p>
+        <label>
+          Question label
+          <input
+            aria-label="Question label"
+            maxLength={200}
+            placeholder="e.g., How will you serve this document?"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            required
+          />
+        </label>
+        <label>
+          Group
+          <input
+            aria-label="Group"
+            list="choice-groups"
+            maxLength={80}
+            value={group}
+            onChange={(e) => setGroup(e.target.value)}
+            required
+          />
+        </label>
+        <datalist id="choice-groups">
+          {[...new Set(p.spec.questions.map((q) => q.group))].map((g) => (
+            <option key={g}>{g}</option>
+          ))}
+        </datalist>
+        <label>
+          Options source
+          <PresetSelect
+            ariaLabel="Options source"
+            value={source}
+            allowFreeText={false}
+            jurisdiction={p.jurisdiction}
+            catalog={catalog}
+            onChange={(next) => setSource(next)}
+          />
+        </label>
+        {source === "__custom__" ? (
+          <label>
+            Options (one per line)
+            <textarea
+              aria-label="Options (one per line)"
+              rows={5}
+              placeholder={"Mail\nE-mail\nHand delivery"}
+              value={rawOptions}
+              onChange={(e) => setRawOptions(e.target.value)}
+            />
+            <small className={optionError && rawOptions.trim() ? "choice-err" : ""}>
+              {optionError && rawOptions.trim()
+                ? optionError
+                : parsed.length
+                  ? `${parsed.length} options`
+                  : "Enter at least two options, one per line."}
+            </small>
+          </label>
+        ) : (
+          <div className="choice-preview">
+            <small>
+              {presetItems.length} built-in options:{" "}
+              {presetItems.slice(0, 6).join(", ")}
+              {presetItems.length > 6 ? "…" : ""}
+            </small>
+            <button
+              type="button"
+              className="plain org-preview-link"
+              onClick={() => {
+                setRawOptions(presetItems.join("\n"));
+                setSource("__custom__");
+              }}
+            >
+              Customize list
+            </button>
+          </div>
+        )}
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={required}
+            onChange={(e) => setRequired(e.target.checked)}
+          />
+          Required
+        </label>
+        <div className="ai-foot row wrap">
+          <div className="grow" />
+          <button type="button" onClick={close}>
+            Cancel
+          </button>
+          <button type="submit" className="primary" disabled={!valid}>
+            <Plus size={16} />
+            Add question
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
 type Props = {
   p: Project;
   selected: string;
@@ -46,9 +275,13 @@ export function Mapper({
   editPlacements,
 }: Props) {
   const spec = p.spec;
-  const [organize, setOrganize] = useState(false);
+  const presets = usePresets();
+  const organizer = useOrganizer(p);
   const [smart, setSmart] = useState(false);
+  const [addingChoice, setAddingChoice] = useState(false);
   const [draft, setDraft] = useState(spec);
+  const [customMode, setCustomMode] = useState(false);
+  const [customText, setCustomText] = useState("");
   const [search, setSearch] = useState("");
   const [focus, setFocus] = useState("");
   useEffect(() => {
@@ -81,8 +314,13 @@ export function Mapper({
     save(next);
   }
   function edit(field?: Field) {
-    setDraft(structuredClone(spec));
+    const cloned = structuredClone(spec);
+    const targetQ = cloned.questions.find((q) => q.id === selected);
+    setDraft(cloned);
     setFocus(field?.id ?? "");
+    const isCustom = !field && !!targetQ?.options?.length;
+    setCustomMode(isCustom);
+    setCustomText(isCustom ? (targetQ?.options ?? []).join("\n") : "");
     setEditing(true);
     document.querySelector(".panel")?.scrollTo(0, 0);
   }
@@ -93,12 +331,36 @@ export function Mapper({
       ? p.fields.filter((f) => f.id === focus)
       : fields(selected);
     const destinations = Object.values(draft.bindings).map((b) => b.question);
+    const isMultiline = shown.length > 0 && shown.every((f) => f.rows?.length);
+    const standaloneChoice = !!q && !focus && q.type === "choice" && !shown.length;
+    const canConfigureChoices =
+      !!q && !focus && ((q.type === "text" && !isMultiline) || standaloneChoice);
+    const parsedCustom = parseCustomOptions(customText);
+    const customError =
+      canConfigureChoices && customMode
+        ? validateCustomOptions(parsedCustom)
+        : "";
+    const choiceSourceValue = customMode ? "__custom__" : (q?.preset ?? "");
+    const presetItems =
+      q?.preset && !customMode ? (presets?.options[q.preset] ?? []) : [];
+    const whenQuestion = q?.when
+      ? draft.questions.find((t) => t.id === q.when)
+      : undefined;
+    const whenOptions = whenQuestion
+      ? questionOptions(whenQuestion, fields(whenQuestion.id), presets)
+      : [];
+    const hasDependents =
+      !!q && draft.questions.some((t) => t.when === q.id);
     const valid =
       shown.every(
         (f) =>
           draft.bindings[f.id].question || draft.bindings[f.id].reason?.trim(),
       ) &&
-      (!q || (q.group.trim() && q.prompt.trim()));
+      (!q ||
+        (q.group.trim() &&
+          q.prompt.trim() &&
+          !customError &&
+          (!standaloneChoice || !!q.preset || parsedCustom.length >= 2)));
     return (
       <>
         <div className="row">
@@ -128,10 +390,91 @@ export function Mapper({
                   value={q.format}
                   change={(format) => {
                     q.format = format;
+                    if (format !== "text") {
+                      q.preset = "";
+                      q.options = [];
+                      setCustomMode(false);
+                      setCustomText("");
+                    }
                     update();
                   }}
                 />
               </label>
+            )}
+            {canConfigureChoices && q.format === "text" && (
+              <div className="choice-config">
+                <label>
+                  Dropdown / multiple-choice list
+                  <PresetSelect
+                    ariaLabel="Choice list"
+                    value={choiceSourceValue}
+                    allowFreeText={!standaloneChoice}
+                    jurisdiction={p.jurisdiction}
+                    catalog={presets}
+                    onChange={(next) => {
+                      if (next === "__custom__") {
+                        q.preset = "";
+                        const initialOpts = q.options?.length
+                          ? q.options
+                          : [];
+                        q.options = initialOpts;
+                        setCustomMode(true);
+                        setCustomText(initialOpts.join("\n"));
+                      } else {
+                        q.preset = next;
+                        q.options = [];
+                        setCustomMode(false);
+                        setCustomText("");
+                      }
+                      update();
+                    }}
+                  />
+                </label>
+                {customMode ? (
+                  <label>
+                    Options (one per line)
+                    <textarea
+                      aria-label="Multiple-choice options"
+                      rows={5}
+                      placeholder={"Option 1\nOption 2"}
+                      value={customText}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        setCustomText(raw);
+                        q.preset = "";
+                        q.options = parseCustomOptions(raw);
+                        update();
+                      }}
+                    />
+                    <small className={customError ? "choice-err" : ""}>
+                      {customError || `${parsedCustom.length} options`}
+                    </small>
+                  </label>
+                ) : (
+                  q.preset && (
+                    <div className="choice-preview">
+                      <small>
+                        {presetItems.length} options:{" "}
+                        {presetItems.slice(0, 5).join(", ")}
+                        {presetItems.length > 5 ? "…" : ""}
+                      </small>
+                      <button
+                        type="button"
+                        className="plain org-preview-link"
+                        onClick={() => {
+                          q.preset = "";
+                          q.options = [...presetItems];
+                          setCustomMode(true);
+                          setCustomText(presetItems.join("\n"));
+                          update();
+                        }}
+                      >
+                        Customize list
+                      </button>
+                    </div>
+                  )
+                )}
+              </div>
             )}
             {p.flatSource && shown.length > 0 && (
               <small>
@@ -233,7 +576,7 @@ export function Mapper({
                 ) && (
                   <label>
                     Compare with
-                    {q.operator !== "contains" && fields(q.when)[0]?.options ? (
+                    {q.operator !== "contains" && whenOptions.length > 0 ? (
                       <select
                         value={q.match ?? ""}
                         onChange={(e) => {
@@ -242,8 +585,10 @@ export function Mapper({
                         }}
                       >
                         <option value="">Choose an answer</option>
-                        {Object.keys(fields(q.when)[0].options!).map((k) => (
-                          <option key={k}>{k}</option>
+                        {whenOptions.map((k) => (
+                          <option key={k} value={k}>
+                            {k}
+                          </option>
                         ))}
                       </select>
                     ) : (
@@ -360,16 +705,44 @@ export function Mapper({
           );
         })}
         <div className="actions">
+          {standaloneChoice && (
+            <button
+              type="button"
+              className="destructive"
+              disabled={hasDependents}
+              title={
+                hasDependents
+                  ? "Remove show-if rules using this question first."
+                  : "Delete this custom question"
+              }
+              onClick={() => {
+                draft.questions = draft.questions.filter((t) => t.id !== q!.id);
+                save(draft);
+              }}
+            >
+              <Trash2 size={15} />
+              Delete
+            </button>
+          )}
+          <div className="grow" />
           <button onClick={() => setEditing(false)}>Cancel</button>
           <button
             className="primary"
             disabled={!valid}
             onClick={() => {
-              if (q && !focus) q.review = false;
+              if (q && !focus) {
+                q.review = false;
+                if (customMode) {
+                  q.preset = "";
+                  q.options = parseCustomOptions(customText);
+                }
+              }
               draft.questions = draft.questions.filter(
                 (t) =>
                   destinations.includes(t.id) ||
-                  draft.questions.some((b) => b.when === t.id),
+                  draft.questions.some((b) => b.when === t.id) ||
+                  (t.type === "choice" &&
+                    (!!t.preset || (t.options?.length ?? 0) >= 2)),
               );
               save(draft);
             }}
@@ -382,19 +755,30 @@ export function Mapper({
   }
   return (
     <>
-      {organize && (
-        <Organize p={p} save={save} close={() => setOrganize(false)} />
+      {organizer.mode && (
+        <Organize p={p} save={save} organizer={organizer} />
       )}
       {smart && (
         <SmartMapping {...{ p, fields, save }} close={() => setSmart(false)} />
+      )}
+      {addingChoice && (
+        <AddChoiceModal
+          p={p}
+          defaultGroup={current?.group ?? spec.questions[0]?.group ?? "Other"}
+          catalog={presets}
+          save={save}
+          select={(id) => select(id)}
+          close={() => setAddingChoice(false)}
+        />
       )}
       <div className="row wrap">
         <h2>Questions</h2>
         <em>{spec.questions.length}</em>
         <div className="grow" />
-        {!!spec.questions.length && (
-          <button onClick={() => setOrganize(true)}>Organize with Jev</button>
-        )}
+        <button type="button" onClick={() => setAddingChoice(true)}>
+          <Plus />
+          Add choice
+        </button>
         {!p.flatSource && (
           <button className="tinted" onClick={() => setSmart(true)}>
             <Sparkles />
@@ -407,6 +791,36 @@ export function Mapper({
         {p.pages.length} page{p.pages.length === 1 ? "" : "s"} · Select a
         question to see its destinations.
       </p>
+      <div className="org-bar">
+        <div className="row wrap">
+          <button
+            type="button"
+            disabled={!spec.questions.length}
+            onClick={organizer.startAnalyze}
+          >
+            <Sparkles />
+            Organize with Jev
+          </button>
+          <small className="org-count">
+            {spec.questions.length}{" "}
+            {spec.questions.length === 1 ? "question" : "questions"}
+            {p.parts?.length ? " · " + p.parts.length + " documents" : ""}
+          </small>
+          <div className="grow" />
+          <button
+            type="button"
+            className="plain org-preview-link"
+            disabled={!spec.questions.length}
+            onClick={organizer.openPreview}
+          >
+            Preview data
+          </button>
+        </div>
+        <small className="org-disclosure">
+          Sends form metadata to TypeSafe and may incur charges. No answers or
+          PDF pages are sent.
+        </small>
+      </div>
       {p.flatSource && (
         <div className="row wrap mapper-tools">
           <button onClick={editPlacements}>
@@ -483,12 +897,24 @@ export function Mapper({
               className={"question " + (q.id === selected ? "selected" : "")}
             >
               <button className="qtitle" onClick={() => select(q.id)}>
-                {q.type !== "text" ? <SquareCheckBig /> : <Type />}
+                {q.type === "check" ? (
+                  <SquareCheckBig />
+                ) : q.type === "choice" || q.preset || q.options?.length ? (
+                  <ListChecks />
+                ) : (
+                  <Type />
+                )}
                 <span className="grow">
                   {q.prompt}
                   {q.required ? " *" : ""}
                 </span>
-                {q.format !== "text" && <small>{q.format}</small>}
+                {q.preset ? (
+                  <small>{presetLabel(q.preset, presets)}</small>
+                ) : q.options?.length ? (
+                  <small>{q.options.length} choices</small>
+                ) : (
+                  q.format !== "text" && <small>{q.format}</small>
+                )}
                 {q.review && <AlertTriangle color="#b66412" />}
                 {q.when && <small>Conditional</small>}
                 {linked.length > 0 && (
@@ -525,6 +951,19 @@ export function Mapper({
                       {f.option ? " · " + f.option : ""}
                     </button>
                   ))}
+                  {q.preset && (
+                    <p>
+                      Dropdown · {presetLabel(q.preset, presets)} (
+                      {(presets?.options[q.preset] ?? []).length} options)
+                    </p>
+                  )}
+                  {!q.preset && !!q.options?.length && (
+                    <p>
+                      Dropdown · {q.options.length} custom options (
+                      {q.options.slice(0, 4).join(", ")}
+                      {q.options.length > 4 ? "…" : ""})
+                    </p>
+                  )}
                   {q.when && (
                     <p>
                       Shown when{" "}
@@ -532,7 +971,13 @@ export function Mapper({
                       {(q.operator ?? "checked").replace("_", " ")} {q.match}
                     </p>
                   )}
-                  {!linked.length && <p>Controls follow-up questions.</p>}
+                  {!linked.length && (
+                    <p>
+                      {q.type === "choice"
+                        ? "Interview-only multiple-choice question."
+                        : "Controls follow-up questions."}
+                    </p>
+                  )}
                   <div className="row">
                     {q.review && (
                       <button

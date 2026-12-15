@@ -24,7 +24,7 @@ from pydantic import ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from . import auth, hosted, jev, keystore, packets, sharing, storage
+from . import auth, hosted, jev, keystore, packets, presets, sharing, storage
 from .compat import package
 from .crypto import CryptoError, KeyMismatchError
 from .model import (
@@ -464,6 +464,16 @@ def health():
                 "reportlab",
                 "cryptography",
             ]
+        },
+    }
+
+
+@app.get("/api/presets")
+def list_presets():
+    return {
+        "presets": presets.catalog(),
+        "options": {
+            key: presets.resolve_preset(key) for key in presets.PRESETS
         },
     }
 
@@ -1425,7 +1435,7 @@ def organize(pid: str, body: Organize):
         return {
             "payload": payload,
             "next": following if following < len(spec.questions) else None,
-            "size": len(payload["state"]),
+            "size": len(spec.questions[body.offset : following]),
         }
     tokens, answers = jev.classify(HOME, payload)
     rows = []
@@ -1442,6 +1452,8 @@ def organize(pid: str, body: Organize):
             if kind == "section" and payload["state"][target]["group"] == label:
                 continue
             action = {"kind": kind, "value": label if kind == "section" else value}
+        if confidence < jev.MIN_CONFIDENCE[action["kind"]]:
+            continue
         rows.append({"id": target, "label": label, "confidence": confidence, **action})
     return record_lookup(row["document"], {"tokens": tokens, "rows": rows})
 

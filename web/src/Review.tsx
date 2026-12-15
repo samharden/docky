@@ -222,7 +222,7 @@ export function Review({
                             checked={!!values[q.id]}
                             onChange={(e) => update(e.target.checked)}
                           />
-                        ) : q.type === "choice" ? (
+                        ) : q.type === "choice" || q.options?.length ? (
                           <select
                             value={value}
                             onChange={(e) => update(e.target.value)}

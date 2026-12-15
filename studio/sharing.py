@@ -24,7 +24,14 @@ from pydantic import Field, ValidationError
 
 from . import hosted, storage
 from .crypto import CryptoError
-from .model import Spec, Strict, multiline_questions, resolve, visible_ids
+from .model import (
+    Spec,
+    Strict,
+    multiline_questions,
+    question_options,
+    resolve,
+    visible_ids,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "studio" / "portal"
@@ -90,11 +97,16 @@ def questions(spec, info):
 
 
 def options(spec, info):
-    return {
+    result = {
         spec.bindings[f["id"]].question: list(f["options"])
         for f in info["fields"]
         if f["type"] == "choice"
     }
+    for q in spec.questions:
+        opts = question_options(q)
+        if opts:
+            result[q.id] = opts
+    return result
 
 
 def validated(spec, info, answers, partial=False):

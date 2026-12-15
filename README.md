@@ -19,11 +19,12 @@ Use **Map fields → Edit mapping → Show this question** to select a controlli
 
 ### Review an entire interview with Jev
 
-1. Open a mapped PDF or a combined packet. Choose **Map fields → Organize with Jev**. Use **Preview data to be sent** to inspect any group. The preview stays local.
-2. Choose **Analyze entire interview** or expand the preview to analyze one group. Docky looks across the current interview for earlier compatible questions, including those in other packet documents. It sends up to eight target questions per request to TypeSafe using your configured key. Each request may incur charges. You can pause between groups or retry unfinished groups while the dialog is open. Closing the dialog discards unapplied suggestions.
-3. Review each match and its PDF locations. For example, reuse the petitioner's full name for a printed name field, keeping the respondent separate. Accepting a match links both sets of fields to one answer and preserves required and review flags. Conflicting suggestions cannot be selected together.
-4. Review **Conditions** based on earlier checkboxes, choice options or answered text questions. **Screening questions** are editable, interview-only checkboxes for common topics such as children and employment. Select the follow-ups that should appear when checked. Docky inserts one screen before its first selected follow-up. Existing conditional questions and their controllers are protected from merging and replacement rules.
-5. Choose **Apply selected** to save one new revision. Check both paths in **Interview** and inspect a generated PDF before sharing. Editing a packet leaves the source interviews unchanged.
+1. Open a mapped PDF or a combined packet in **Map fields**. Check the question count and disclosure beside **Organize with Jev**, and use **Preview data** to inspect every outbound payload in a read-only expandable list. Opening or closing the preview stays local and never starts analysis.
+2. Select **Organize with Jev** to analyze every mapped question in the open revision—including all documents in a combined packet—regardless of search, review filters, selected field or visible page. Docky checks that a TypeSafe API key is configured in **AI settings** first; if missing, configure a key and click **Organize with Jev** again to start.
+3. Docky looks across the current interview for earlier compatible questions, including those in other packet documents, sending bounded requests of up to eight target questions at a time to TypeSafe. Each request may incur charges. Progress updates automatically (for example, **16 of 43 questions analyzed**). You can **Pause** and **Resume** unfinished questions while the dialog stays open; closing stops future requests, though an in-flight call may still incur a charge, and a stale revision stops analysis until you reload.
+4. At completion, review the single consolidated list of suggestions—or an explicit no-suggestions result. Nothing starts selected. Review each match and its PDF locations: for example, reuse the petitioner's full name for a printed name field while keeping the respondent separate. Accepting a match links both sets of fields to one answer and preserves required and review flags. Conflicting suggestions cannot be selected together.
+5. Review **Conditions** based on earlier checkboxes, choice options or answered text questions. **Screening questions** are editable, interview-only checkboxes for common topics such as children and employment. Select the follow-ups that should appear when checked. Docky inserts one screen before its first selected follow-up. Existing conditional questions and their controllers are protected from merging and replacement rules.
+6. Choose **Apply selected** to save one new revision, or close with zero selections to leave the interview unchanged. Check both paths in **Interview** and inspect a generated PDF before sharing. Editing a packet leaves the source interviews unchanged.
 
 The request includes question and neighboring text, groups (which may include document names), formats, field labels, page numbers, candidate rules and choice labels. Review these for private information. The organizer excludes interview answers, submissions and PDF pages. The packet matcher and manual rule editor work without an API key.
 
@@ -203,6 +204,10 @@ In local mode, SQLite in `.local/studio.sqlite` stores saved drafts, submitted a
 
 Local mode has one owner account. Server-side encryption at rest does not provide secure deletion, multiuser isolation, or protection against a compromised unlocked OS account or leaked invitation links. Keep it on loopback. See the [hosted setup](docs/VERCEL.md) and [encryption operations guide](docs/ENCRYPTION_OPS.md) for Vercel storage, `DOCKY_MASTER_KEY` configuration, recovery, and key rotation. Processing uses a separate worker process with a 25-second timeout and a 12 MiB file cap, 40 pages and 500 widgets. This is not a security sandbox. Only open trusted public blank forms and trusted Docky packages.
 
+## Acknowledgments
+
+Built with AI coding assistance from Google Gemini and OpenAI Codex.
+
 ## License
 
 Docky’s original code and documentation are available under the [Security review](SECURITY.md) · [MIT license](LICENSE). Third-party forms and dependencies retain their own terms. The fictional visitor examples are Docky fixtures.
@@ -211,3 +216,4 @@ Docky’s original code and documentation are available under the [Security revi
 
 - [Florida Courts 12.915](https://flcourts-media.flcourts.gov/content/download/685859/file_pdf/915.pdf), 08/23 research copy. SHA-256 `3aa758df4959b85af544747d6511cb736c98dbc435903d062aa1505339862a93`. Page counts 0, 0, 17, 26. A changed hash gets generic intake.
 - [Official Favorite Fruits](https://github.com/jhpyle/docassemble/blob/1313b8db4cb899a096768e7e9e36348fa91097be/docassemble_demo/docassemble/demo/data/templates/Official_Favorite_Fruits.pdf) from docassemble.demo under its [MIT license](fixtures/fruits-LICENSE.txt).
+- [US counties dataset](studio/data/us_counties.json) derived from the public-domain [2020 US Census Bureau national county FIPS codes](https://www2.census.gov/geo/docs/reference/codes2020/national_county2020.txt).

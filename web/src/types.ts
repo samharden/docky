@@ -5,6 +5,8 @@ export type Question = {
   prompt: string;
   format: Format;
   type: "text" | "check" | "choice";
+  preset?: string;
+  options?: string[];
   group: string;
   required: boolean;
   when: string;
@@ -66,6 +68,7 @@ export type Placement = {
 export type Part = { name: string; start: number; end: number };
 export type Project = {
   parts?: Part[];
+  jurisdiction?: string;
   flatSource?: string | null;
   layout: Placement[];
   workspace: string;
@@ -122,6 +125,13 @@ export type InterviewSession = {
   review: boolean;
   result?: Output;
 };
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 export async function api<T>(
   url: string,
   body?: unknown,
@@ -140,12 +150,15 @@ export async function api<T>(
           },
           body: form ? body : JSON.stringify(body),
         }
-      : {},
+      : signal
+        ? { signal }
+        : {},
   );
   if (r.status === 401) window.dispatchEvent(new Event("docky:expired"));
   if (!r.ok) {
     const error = await r.json().catch(() => ({}));
-    throw new Error(
+    throw new ApiError(
+      r.status,
       typeof error.detail === "string"
         ? error.detail
         : "Could not complete that action. Check your entries and try again.",

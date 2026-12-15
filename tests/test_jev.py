@@ -491,3 +491,91 @@ def test_screen_order_survives_placement_revision_and_only_active_fields_render(
         "f0": "Example",
         "f1": "Example",
     }
+
+
+def test_smarter_organization_candidates_screens_and_context():
+    from studio import model, pdf
+
+    info = pdf.inspect((api.ROOT / "fixtures/12.915.pdf").read_bytes())
+    generic_info = {**info, "hash": "generic-12915-regression"}
+    spec = model.propose(generic_info)
+
+    all_questions = {}
+    all_states = {}
+    for offset in range(0, len(spec.questions), jev.BATCH):
+        payload, _ = jev.organization(spec, generic_info, offset)
+        assert payload["state"]["interview"]["total_questions"] == len(spec.questions)
+        assert len(payload["state"]["interview"]["outline"]) == len(spec.questions)
+        all_questions.update(payload["questions"])
+        all_states.update(payload["state"])
+
+    # Filing-party contact fields bridge to earlier unlabeled fields of the same kind,
+    # without noise from unrelated fields like Case Number or Judicial Circuit Number.
+    assert set(all_questions["q29_duplicate"]["criteria"]) == {"keep", "q7"}
+    assert set(all_questions["q31_duplicate"]["criteria"]) == {"keep", "q12"}
+    assert set(all_questions["q32_duplicate"]["criteria"]) == {"keep", "q13"}
+    assert set(all_questions["q33_duplicate"]["criteria"]) == {"keep", "q14"}
+
+    # Distinct facts stay strictly separated: secondary emails, phone vs fax,
+    # mailed vs e-mailed, and opposing party/nonlawyer vs filing party.
+    assert "q15_duplicate" not in all_questions
+    assert "q16_duplicate" not in all_questions
+    assert "q18_duplicate" not in all_questions
+    assert "q25_duplicate" not in all_questions
+    assert "q42_duplicate" not in all_questions
+
+    # Block-level screen propagates to business name inside the nonlawyer block,
+    # while "other party or attorney" avoids false "attorney" / "other" screens.
+    q22_branches = " ".join(all_questions["q22_branch"]["criteria"].values())
+    assert "represented by an attorney" not in q22_branches
+    assert "anything else" not in q22_branches
+    q37_branches = " ".join(all_questions["q37_branch"]["criteria"].values())
+    assert "Did someone help you complete this form?" in q37_branches
+    q15_branches = " ".join(all_questions["q15_branch"]["criteria"].values())
+    assert "secondary email address" in q15_branches
+    assert "before" in all_states["q37"] and "after" in all_states["q37"]
+    assert all_states["q33"]["kind"] == "email"
+
+
+def test_organize_filters_low_confidence_and_reports_exact_batch_size(
+    client, monkeypatch
+):
+    p = client.post(
+        "/api/projects",
+        files={"file": ("sample.pdf", (api.ROOT / "fixtures/fruits.pdf").read_bytes())},
+    ).json()
+    url = "/api/projects/" + p["id"]
+    spec = p["spec"]
+    for q, prompt in zip(
+        spec["questions"],
+        ["Petitioner name", "Name of petitioner", "Employer name", "Employer address"],
+        strict=True,
+    ):
+        q["prompt"] = prompt
+    client.post(url + "/save", json={"revision": 1, "spec": spec})
+    preview = client.post(url + "/organize", json={"revision": 2, "offset": 0}).json()
+    assert preview["size"] == 4
+    assert "interview" in preview["payload"]["state"]
+
+    def low_conf(_home, payload):
+        questions = payload["questions"]
+        replies = {k: {"choice": "keep", "confidence": 0.9} for k in questions}
+        replies["q0_section"] = {"choice": "case", "confidence": 0.45}
+        replies["q1_duplicate"] = {"choice": "q0", "confidence": 0.55}
+        replies["q2_branch"] = {
+            "choice": next(
+                k
+                for k, v in questions["q2_branch"]["criteria"].items()
+                if "employed" in v
+            ),
+            "confidence": 0.88,
+        }
+        return {"answers": replies, "usage": {"input_tokens": 200}}
+
+    monkeypatch.setattr(jev, "request", low_conf)
+    result = client.post(
+        url + "/organize", json={"revision": 2, "offset": 0, "analyze": True}
+    ).json()
+    assert [(r["kind"], r["id"], r["value"]) for r in result["rows"]] == [
+        ("screen", "q2", "employment")
+    ]

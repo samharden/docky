@@ -984,9 +984,14 @@ input[hidden] {
   display: flex;
   flex-direction: column;
 }
+.project-dialog:modal {
+  overscroll-behavior: contain;
+}
 .project-dialog::backdrop {
   background: #18132b5c;
   backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 .project-dialog.compact {
   width: min(458px, 94vw);
@@ -1984,6 +1989,36 @@ button.destructive:hover {
 }
 
 /* Author review of whole-interview suggestions */
+.org-bar {
+  background: #f8f7ff;
+  border: 1px solid #e4defc;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 12px 0;
+  display: grid;
+  gap: 8px;
+}
+.org-count {
+  color: var(--ink);
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+}
+.org-preview-link {
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  padding: 4px 6px;
+}
+.org-preview-link:disabled {
+  color: var(--muted);
+  text-decoration: none;
+}
+.org-disclosure {
+  color: var(--muted);
+  line-height: 1.45;
+}
 .org-summary {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2002,11 +2037,41 @@ button.destructive:hover {
 }
 .org-summary div:last-child strong { color: var(--brand); }
 .organize h3 { margin: 22px 0 0; font-size: 18px; }
-.org-preview { margin-top: 15px; }
-.org-preview summary { cursor: pointer; font-weight: 600; color: var(--brand); }
-.org-preview .row, .org-status { margin-top: 14px; }
-.org-preview pre { overflow-wrap: anywhere; }
-.org-status progress { height: 6px; }
+.org-key-prompt {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fafbfe;
+}
+.org-key-prompt h3 { margin: 0 0 6px; font-size: 16px; }
+.org-key-prompt p { margin: 0; }
+.org-note, .org-empty { margin-top: 16px; }
+.org-preview-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}
+.org-preview-item {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: #fafbfe;
+}
+.org-preview-item summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--brand);
+}
+.org-preview-item pre {
+  margin: 10px 0 0;
+  overflow: auto;
+  max-height: 320px;
+  overflow-wrap: anywhere;
+}
+.org-status { margin-top: 14px; display: grid; gap: 8px; }
+.org-status progress { height: 6px; width: 100%; }
+.org-running-note { color: var(--muted); line-height: 1.45; }
 .org-filters, .org-kind {
   display: flex;
   align-items: center;
@@ -2055,6 +2120,40 @@ button.destructive:hover {
 .org-option:has(:disabled) { cursor: default; color: var(--muted); }
 .org-option small, .org-action { display: block; margin-top: 3px; }
 .org-action { color: var(--ink); margin-top: 7px; }
+.choice-config {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.choice-preview {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8f7ff;
+  border: 1px solid #e4defc;
+}
+.choice-preview small {
+  color: var(--muted);
+  flex: 1;
+  min-width: 140px;
+}
+.choice-err {
+  color: #a33b24;
+}
+.choice-modal {
+  display: grid;
+  gap: 12px;
+}
+.choice-modal .ai-foot {
+  padding-inline: 0;
+  padding-bottom: 0;
+  border-top: 1px solid var(--line);
+  margin-top: 6px;
+}
 @media (max-width: 540px) {
   .organize .org-option { grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
   .org-option > small { grid-column: 2; }

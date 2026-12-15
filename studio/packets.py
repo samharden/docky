@@ -101,7 +101,7 @@ def plan(rows):
     controls = {q.when for q in questions}
 
     def signature(q):
-        return q.type, q.format, sources[q.id][1:]
+        return q.type, q.format, q.preset, tuple(q.options), sources[q.id][1:]
 
     for i, q in enumerate(questions):
         if q.when or q.id in controls:

@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .presets import default_preset, is_valid_preset, resolve_preset
+
 FL = "3aa758df4959b85af544747d6511cb736c98dbc435903d062aa1505339862a93"
 FRUIT = "13e4cbf4d1671659d9703660006c9e8cf8e90ef4f0d401b3019c07594f35ddf1"
 
@@ -21,6 +23,8 @@ class Question(Strict):
     group: str = Field(min_length=1, max_length=80)
     type: Literal["text", "check", "choice"]
     format: Literal["text", "date", "email", "phone", "number", "currency"] = "text"
+    preset: str = Field(default="", max_length=40)
+    options: list[str] = Field(default_factory=list, max_length=400)
     required: bool = False
     when: str = ""
     operator: Literal[
@@ -28,6 +32,12 @@ class Question(Strict):
     ] = "checked"
     match: str = Field(default="", max_length=200)
     review: bool = False
+
+
+def question_options(q: Question) -> list[str]:
+    if q.preset:
+        return resolve_preset(q.preset)
+    return list(q.options)
 
 
 class Binding(Strict):
@@ -48,9 +58,52 @@ class Spec(Strict):
             raise ValueError(
                 "Each question needs a unique ID and each field needs a decision."
             )
+        bound_types: dict[str, set[str]] = {}
+        for f in info["fields"]:
+            bq = self.bindings[f["id"]].question
+            if bq:
+                bound_types.setdefault(bq, set()).add(f.get("type", ""))
         for q in self.questions:
             if q.type != "text" and q.format != "text":
                 raise ValueError("Only text fields can have an input format.")
+            if q.preset or q.options:
+                if q.type == "check":
+                    raise ValueError("Checkboxes cannot have dropdown options.")
+                if q.type == "choice" and q.id in bound_types:
+                    raise ValueError("PDF choice groups keep their printed options.")
+                if q.format != "text":
+                    raise ValueError(
+                        "Use plain text format with dropdown or multiple-choice options."
+                    )
+                if q.preset and q.options:
+                    raise ValueError(
+                        "Choose either a preset list or custom options, not both."
+                    )
+                if q.preset and not is_valid_preset(q.preset):
+                    raise ValueError("Choose a valid built-in option list.")
+                if q.options:
+                    if len(q.options) < 2:
+                        raise ValueError("Add at least two multiple-choice options.")
+                    seen_opts = set()
+                    for opt in q.options:
+                        cleaned = opt.strip()
+                        if (
+                            not cleaned
+                            or len(cleaned) > 200
+                            or any(ord(c) < 32 for c in cleaned)
+                        ):
+                            raise ValueError(
+                                "Each multiple-choice option must be 1–200 plain characters."
+                            )
+                        if cleaned.casefold() in seen_opts:
+                            raise ValueError(
+                                "Remove duplicate multiple-choice options."
+                            )
+                        seen_opts.add(cleaned.casefold())
+            elif q.type == "choice" and q.id not in bound_types:
+                raise ValueError(
+                    "Standalone multiple-choice questions need a preset or at least two options."
+                )
             if q.when:
                 parent = keys.get(q.when)
                 if parent is None or (q.operator in ("checked", "unchecked")) != (
@@ -89,9 +142,15 @@ class Spec(Strict):
                 b.question not in keys or keys[b.question].type != f["type"] or b.reason
             ):
                 raise ValueError("Choose a compatible question or a blank reason.")
-        used = {b.question for b in self.bindings.values()} | {
-            q.when for q in self.questions
-        }
+        used = (
+            {b.question for b in self.bindings.values()}
+            | {q.when for q in self.questions}
+            | {
+                q.id
+                for q in self.questions
+                if q.type == "choice" and (q.options or q.preset)
+            }
+        )
         if any(q.id not in used for q in self.questions):
             raise ValueError("Remove questions without destinations.")
 
@@ -112,6 +171,7 @@ class Spec(Strict):
 
 def propose(info):
     florida = info["hash"] == FL
+    jurisdiction = info.get("jurisdiction") or ("FL" if florida else "")
     questions, bindings = {}, {}
     for i, f in enumerate(info["fields"]):
         key = f"q{i}"
@@ -167,6 +227,12 @@ def propose(info):
                 continue
             if i == 38:
                 prompt = "Street of nonlawyer"
+        preset = (
+            default_preset(prompt, jurisdiction)
+            or default_preset(f["label"], jurisdiction)
+            if f["type"] == "text" and not f.get("rows")
+            else ""
+        )
         questions.setdefault(
             key,
             Question(
@@ -174,6 +240,7 @@ def propose(info):
                 prompt=prompt,
                 group=group,
                 type=f["type"],
+                preset=preset,
                 required=florida and key == "q4",
                 when=when,
                 review=review or f.get("review", False),
@@ -277,6 +344,9 @@ def resolve(spec, answers, test=False, *, partial=False, info=None):
             except ValueError:
                 if not partial:
                     raise
+        opts = question_options(q)
+        if opts and value and value not in opts and not partial:
+            raise ValueError(f"Choose an available option for {q.prompt}")
         values[q.id] = value
     if test:
         values["prior"] = "Taylor Prior"
@@ -322,11 +392,13 @@ def placed_spec(info, items, previous=None, original_labels=None):
                 same = kind == (
                     "check" if question.type == "check" else question.format
                 )
+                clear_choices = field["type"] != "text" or fmt != "text"
                 by_type[kind] = question.model_copy(
                     update={
                         "id": question.id if same else "q_" + uuid4().hex,
                         "type": field["type"],
                         "format": fmt,
+                        **({"preset": "", "options": []} if clear_choices else {}),
                         "review": question.review or (not same and bool(by_type)),
                     }
                 )
@@ -340,6 +412,9 @@ def placed_spec(info, items, previous=None, original_labels=None):
         else:
             q = defaults[proposed.bindings[fid].question]
             q.format = fmt
+            if fmt != "text":
+                q.preset = ""
+                q.options = []
             if previous:
                 q.id = "q_" + uuid4().hex
             additions.append(q)

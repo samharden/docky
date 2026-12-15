@@ -6,6 +6,9 @@ __pycache__/
 node_modules/
 web/dist/
 .local/
+.local*/
+library.json
+*.recovery.json
 .DS_Store
 test-results/
 .ruff_cache/
@@ -24,3 +27,9 @@ coverage/
 playwright-report/
 
 owner-setup.code
+
+# Local agent / handoff notes (kept on disk, excluded from GitHub)
+GEMINI.md
+docs/ENCRYPTION.md
+docs/ENCRYPTION_FOLLOWUP.md
+docs/NEON_ORGANIZE_WHOLE_FORM.md
