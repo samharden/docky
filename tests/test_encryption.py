@@ -868,11 +868,12 @@ def test_hosted_postgres_rotation_and_kms_caching(client, tmp_path, monkeypatch)
         assert c.get(f"{url}/links/{lid}/pdf").content == sub_pdf
     assert provider.backend_calls - before_calls == 1
 
-    # Rotate Postgres library wrapping key (v1 -> v2) with interrupt + resume + verify!
+    # Rotate Postgres library wrapping key (v1 -> v2) with preapproved v2, interrupt + resume + verify!
     dsn = os.environ["DATABASE_URL"]
     lib_id = os.environ["DOCKY_LIBRARY_ID"]
-    trust_v1 = keystore.TrustConfig(
-        library_id=lib_id, provider=provider.name, allowed_key_ids=("v1",)
+    monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1,v2")
+    trust_v12 = keystore.TrustConfig(
+        library_id=lib_id, provider=provider.name, allowed_key_ids=("v1", "v2")
     )
     manifest = tmp_path / "pg-rot-v2.json"
     inter = encrypt_cli.rotate_keys(
@@ -881,16 +882,12 @@ def test_hosted_postgres_rotation_and_kms_caching(client, tmp_path, monkeypatch)
         mode="rewrap",
         manifest_path=manifest,
         provider=provider,
-        trust=trust_v1,
+        trust=trust_v12,
         stop_after_table="projects",
     )
     assert inter["status"] == "interrupted"
-    monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1,v2")
     # Mixed-version read works over hosted API
     assert c.get(f"{url}/links/{lid}/pdf").content == sub_pdf
-    trust_v12 = keystore.TrustConfig(
-        library_id=lib_id, provider=provider.name, allowed_key_ids=("v1", "v2")
-    )
     done = encrypt_cli.rotate_keys(
         dest_postgres=dsn,
         new_key_id="v2",
@@ -906,7 +903,7 @@ def test_hosted_postgres_rotation_and_kms_caching(client, tmp_path, monkeypatch)
     )
     assert check["status"] == "verified" and check["key_versions_observed"] == ["v2"]
 
-    # Export recovery package from Postgres and verify decryption
+    # Export recovery package from Postgres and verify idempotent import against target
     rec_path = tmp_path / "pg-recovery.json"
     encrypt_cli.export_recovery_package(
         postgres_dsn=dsn,
@@ -915,16 +912,14 @@ def test_hosted_postgres_rotation_and_kms_caching(client, tmp_path, monkeypatch)
         provider=provider,
         trust=trust_v12,
     )
-    fresh_kms = keystore.KMSProvider(InMemoryKMSBackend())
     imp = encrypt_cli.import_recovery_package(
         package_path=rec_path,
         passphrase="fictional-postgres-recovery-passphrase",
-        provider=fresh_kms,
+        postgres_dsn=dsn,
+        provider=provider,
+        trust=trust_v12,
     )
     assert imp["library_id"] == lib_id and set(imp["allowed_key_ids"]) == {"v1", "v2"}
-
-    # Restore v1 as active key for any subsequent tests sharing this disposable DB session
-    monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1,v2")
 
 
 def test_hosted_postgres_plaintext_to_encrypted_migration(tmp_path):
@@ -1080,3 +1075,713 @@ def test_operational_metrics_and_build_exclusions(client, tmp_path):
         text = py_file.read_text()
         assert "InMemoryTestKeyProvider" not in text
         assert "InMemoryKMSBackend" not in text
+        assert "AWSKMSBackend" not in text
+        assert "GCPKMSBackend" not in text
+
+
+# ---------------------------------------------------------------------------
+# Follow-up regression tests for Findings A–E and real master-key hosted flow
+# ---------------------------------------------------------------------------
+
+
+def test_finding_a_prevent_destructive_recovery_imports_sqlite(tmp_path, monkeypatch):
+    """Finding A: reject wrong library, stale package, wrong passphrase, missing target,
+    and conflicting keys without altering existing keys, trust, DB, or readability."""
+    if hosted.HOSTED:
+        pytest.skip("SQLite recovery import regression runs in local mode")
+
+    provider = InMemoryTestKeyProvider(name="test-memory")
+    keystore.set_test_provider(provider)
+    passphrase = "fictional-finding-a-recovery-passphrase-2026"
+
+    # Build Library A (with original + corrected submission PDFs) and Library B
+    home_a = tmp_path / "lib_a"
+    home_b = tmp_path / "lib_b"
+    monkeypatch.setattr(api, "HOME", home_a)
+    with TestClient(api.app, headers=HEADERS) as ca:
+        login(ca)
+        pa = _upload(ca, "fruits.pdf")
+        tok = _send(ca, f"/api/projects/{pa['id']}/links", revision=1, label="LibA")["url"].split("#")[1]
+        orig_pdf_a = ca.post(
+            "/fill/submit",
+            headers={"X-Invitation": tok},
+            json={"answers": {"q0": "Fig"}, "submitter": "Person A"},
+        ).content
+        lid_a = ca.get("/api/submissions").json()[0]["id"]
+        _send(ca, f"/api/submissions/{lid_a}/correct", version=0, answers={"q0": "Date"})
+        corr_pdf_a = ca.get(f"/api/projects/{pa['id']}/links/{lid_a}/pdf").content
+
+    # Export v1 recovery package & pre-rotation backup for A, then rotate A to v2
+    pre_backup_a = tmp_path / "a_v1_backup.sqlite"
+    encrypt_cli.backup_sqlite_library(home=home_a, dest_backup=pre_backup_a, provider=provider)
+    pkg_a_v1 = tmp_path / "a_v1.recovery.json"
+    encrypt_cli.export_recovery_package(
+        home=home_a, output_path=pkg_a_v1, passphrase=passphrase, provider=provider
+    )
+    encrypt_cli.rotate_keys(
+        dest_home=home_a,
+        new_key_id="v2",
+        mode="rewrap",
+        manifest_path=tmp_path / "a_rot.json",
+        provider=provider,
+    )
+    pkg_a_v12 = tmp_path / "a_v12.recovery.json"
+    encrypt_cli.export_recovery_package(
+        home=home_a, output_path=pkg_a_v12, passphrase=passphrase, provider=provider
+    )
+
+    # Create Library B in home_b
+    monkeypatch.setattr(api, "HOME", home_b)
+    with TestClient(api.app, headers=HEADERS) as cb:
+        login(cb)
+        pb = _upload(cb, "fruits.pdf")
+        b_source_before = cb.get(f"/api/projects/{pb['id']}/pdf/source").content
+    trust_b_before = (home_b / "library.json").read_bytes()
+    db_b_before = (home_b / "studio.sqlite").read_bytes()
+    keys_before = dict(provider._keys)
+
+    # 1. Missing target must fail before any mutation
+    with pytest.raises((CryptoError, FileNotFoundError, ValueError)):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12, passphrase=passphrase, provider=provider
+        )
+    with pytest.raises((CryptoError, FileNotFoundError, ValueError)):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12,
+            passphrase=passphrase,
+            home=tmp_path / "nonexistent_home",
+            provider=provider,
+        )
+
+    # 2. Wrong library: importing Library A's package into Library B MUST fail & leave B intact!
+    with pytest.raises(CryptoError):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12, passphrase=passphrase, home=home_b, provider=provider
+        )
+    assert (home_b / "library.json").read_bytes() == trust_b_before
+    assert (home_b / "studio.sqlite").read_bytes() == db_b_before
+    assert dict(provider._keys) == keys_before
+    with TestClient(api.app, headers=HEADERS) as cb:
+        login(cb)
+        assert cb.get(f"/api/projects/{pb['id']}/pdf/source").content == b_source_before
+
+    # 3. Stale v1-only package imported into rotated v2 home_a MUST fail & leave trust/keys intact!
+    trust_a_before = (home_a / "library.json").read_bytes()
+    db_a_before = (home_a / "studio.sqlite").read_bytes()
+    with pytest.raises(CryptoError):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v1, passphrase=passphrase, home=home_a, provider=provider
+        )
+    assert (home_a / "library.json").read_bytes() == trust_a_before
+    assert (home_a / "studio.sqlite").read_bytes() == db_a_before
+    assert encrypt_cli.verify_encrypted_library(home=home_a, provider=provider)["status"] == "verified"
+
+    # 4. Wrong passphrase leaves clean restore target untouched (no library.json created)
+    clean_restore = tmp_path / "clean_restore_a"
+    clean_restore.mkdir()
+    (clean_restore / "studio.sqlite").write_bytes(pre_backup_a.read_bytes())
+    fresh_provider = InMemoryTestKeyProvider(name="test-memory")
+    with pytest.raises(CryptoError):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12,
+            passphrase="wrong-recovery-passphrase-2026",
+            home=clean_restore,
+            provider=fresh_provider,
+        )
+    assert not (clean_restore / "library.json").exists()
+    assert not fresh_provider._keys
+
+    # 5. Conflicting key in destination provider rejected without overwriting it!
+    lib_a_id = keystore.load_local_trust(home_a).library_id
+    conflict_provider = InMemoryTestKeyProvider(name="test-memory")
+    bogus_kek = os.urandom(KEY_BYTES)
+    conflict_provider.import_kek(lib_a_id, "v1", bogus_kek)
+    with pytest.raises(CryptoError):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12,
+            passphrase=passphrase,
+            home=clean_restore,
+            provider=conflict_provider,
+        )
+    assert conflict_provider.get_kek(lib_a_id, "v1") == bogus_kek
+    assert not (clean_restore / "library.json").exists()
+
+    # 6. Partial external-store failure mid-import is safe to retry (no trust published early)!
+    class FlakyProvider(InMemoryTestKeyProvider):
+        def __init__(self):
+            super().__init__(name="test-memory")
+            self.fail_on_second = True
+            self.imports = 0
+
+        def import_kek(self, library_id, key_id, kek):
+            self.imports += 1
+            if self.fail_on_second and self.imports == 2:
+                raise keystore.KeyUnavailableError("Simulated partial store failure.")
+            return super().import_kek(library_id, key_id, kek)
+
+    flaky = FlakyProvider()
+    with pytest.raises(CryptoError):
+        encrypt_cli.import_recovery_package(
+            package_path=pkg_a_v12,
+            passphrase=passphrase,
+            home=clean_restore,
+            provider=flaky,
+        )
+    # Trust file was NOT published on partial failure
+    assert not (clean_restore / "library.json").exists()
+    # Retry succeeds, reusing the already-imported identical key and verifying with cold cache!
+    flaky.fail_on_second = False
+    res = encrypt_cli.import_recovery_package(
+        package_path=pkg_a_v12,
+        passphrase=passphrase,
+        home=clean_restore,
+        provider=flaky,
+    )
+    assert res["status"] == "imported" and res["library_id"] == lib_a_id
+    assert (clean_restore / "library.json").is_file()
+
+    # Valid newer package (v1+v2) restored older backup (v1) with exact PDF parity!
+    keystore.set_test_provider(flaky)
+    monkeypatch.setattr(api, "HOME", clean_restore)
+    with TestClient(api.app, headers=HEADERS) as ca_restored:
+        login(ca_restored)
+        assert (
+            ca_restored.get(f"/api/projects/{pa['id']}/links/{lid_a}/pdf?original=true").content
+            == orig_pdf_a
+        )
+        assert (
+            ca_restored.get(f"/api/projects/{pa['id']}/links/{lid_a}/pdf").content
+            == corr_pdf_a
+        )
+
+
+def test_finding_d_recovery_export_refuses_overwrite_and_symlinks(client, tmp_path, monkeypatch):
+    """Finding D: export_recovery_package uses atomic exclusive 0600 creation and refuses overwrites/symlinks."""
+    if hosted.HOSTED:
+        pytest.skip("SQLite export collision test runs in local mode")
+    _upload(client, "fruits.pdf")
+    passphrase = "fictional-finding-d-export-passphrase-2026"
+
+    first_pkg = tmp_path / "recovery-1.recovery.json"
+    encrypt_cli.export_recovery_package(
+        home=tmp_path, output_path=first_pkg, passphrase=passphrase
+    )
+    assert (first_pkg.stat().st_mode & 0o777) == 0o600
+    first_bytes = first_pkg.read_bytes()
+
+    # 1. Collide with existing recovery package -> FileExistsError, unchanged bytes
+    with pytest.raises(FileExistsError):
+        encrypt_cli.export_recovery_package(
+            home=tmp_path, output_path=first_pkg, passphrase=passphrase
+        )
+    assert first_pkg.read_bytes() == first_bytes
+
+    # 2. Collide with studio.sqlite and library.json -> FileExistsError, unchanged bytes
+    for critical in (tmp_path / "studio.sqlite", tmp_path / "library.json"):
+        before = critical.read_bytes()
+        with pytest.raises(FileExistsError):
+            encrypt_cli.export_recovery_package(
+                home=tmp_path, output_path=critical, passphrase=passphrase
+            )
+        assert critical.read_bytes() == before
+
+    # 3. Collide with symlink (existing target & dangling target) -> FileExistsError, target untouched
+    sym_target = tmp_path / "victim.txt"
+    sym_target.write_text("precious-content")
+    sym_link = tmp_path / "existing-link.recovery.json"
+    sym_link.symlink_to(sym_target)
+    with pytest.raises(FileExistsError):
+        encrypt_cli.export_recovery_package(
+            home=tmp_path, output_path=sym_link, passphrase=passphrase
+        )
+    assert sym_target.read_text() == "precious-content"
+
+    dangling = tmp_path / "dangling-link.recovery.json"
+    dangling.symlink_to(tmp_path / "does-not-exist-target")
+    with pytest.raises(FileExistsError):
+        encrypt_cli.export_recovery_package(
+            home=tmp_path, output_path=dangling, passphrase=passphrase
+        )
+    assert not (tmp_path / "does-not-exist-target").exists()
+
+    # 4. Race during publication: file appears right before os.link -> fails cleanly, no leftover temp files!
+    raced = tmp_path / "raced.recovery.json"
+    orig_link = os.link
+
+    def racing_link(src, dst):
+        if Path(dst) == raced and not raced.exists():
+            raced.write_bytes(b"WINNER-BYTES")
+        return orig_link(src, dst)
+
+    monkeypatch.setattr(os, "link", racing_link)
+    with pytest.raises(FileExistsError):
+        encrypt_cli.export_recovery_package(
+            home=tmp_path, output_path=raced, passphrase=passphrase
+        )
+    assert raced.read_bytes() == b"WINNER-BYTES"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_finding_e_cli_postgres_credentials_out_of_argv(tmp_path, monkeypatch, capsys):
+    """Finding E: CLI rejects raw --postgres DSN argv and sanitizes credentials from output/errors."""
+    secret_marker = "SYNTHETIC_PG_PASS_99182"
+    bad_dsn = f"postgresql://postgres:{secret_marker}@127.0.0.1:1/nonexistent"
+
+    # Old password-bearing flags must be rejected by argparse
+    with pytest.raises(SystemExit) as exc:
+        encrypt_cli.main(["init", "--postgres", bad_dsn])
+    assert exc.value.code != 0
+
+    # World-readable --postgres-file must be rejected
+    loose_file = tmp_path / "loose.dsn"
+    loose_file.write_text(bad_dsn + "\n")
+    os.chmod(loose_file, 0o644)
+    rc = encrypt_cli.main(["init", "--postgres-file", str(loose_file)])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert secret_marker not in captured.out and secret_marker not in captured.err
+
+    # Connection error via --postgres-env must NEVER leak the synthetic password!
+    monkeypatch.setenv("TEST_DOCKY_PG_DSN", bad_dsn)
+    rc = encrypt_cli.main(["dry-run", "--source-postgres-env", "TEST_DOCKY_PG_DSN"])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert secret_marker not in captured.out and secret_marker not in captured.err
+
+    # Owner-only --postgres-file resolves cleanly and still sanitizes connection failure
+    strict_file = tmp_path / "strict.dsn"
+    strict_file.write_text(bad_dsn + "\n")
+    os.chmod(strict_file, 0o600)
+    rc = encrypt_cli.main(["dry-run", "--source-postgres-file", str(strict_file)])
+    assert rc != 0
+    captured = capsys.readouterr()
+    assert secret_marker not in captured.out and secret_marker not in captured.err
+
+
+def test_finding_c_preapproved_rotation_and_true_previous_key_id(client, tmp_path):
+    """Finding C: allow preapproved unused key ID, reject actually used ID, and record true previous_key_id."""
+    if hosted.HOSTED:
+        pytest.skip("Local rotation regression runs in local mode")
+    _upload(client, "fruits.pdf")
+    trust = keystore.load_local_trust(tmp_path)
+    assert trust is not None
+    # Preapprove v2 in trust config BEFORE running rotation (matching operator guide)
+    keystore.save_local_trust(
+        tmp_path,
+        keystore.TrustConfig(
+            library_id=trust.library_id,
+            provider=trust.provider,
+            allowed_key_ids=("v1", "v2"),
+        ),
+    )
+    # Rotating to preapproved unused v2 must SUCCEED!
+    m_v2 = tmp_path / "rot-v2.manifest.json"
+    res = encrypt_cli.rotate_keys(
+        dest_home=tmp_path,
+        new_key_id="v2",
+        mode="rewrap",
+        manifest_path=m_v2,
+    )
+    assert res["status"] == "rotated" and res["active_key_id"] == "v2"
+    manifest_v2 = json.loads(m_v2.read_text())
+    assert manifest_v2["previous_key_id"] == "v1"
+
+    # Reusing already-used v1 or v2 must be REJECTED!
+    with pytest.raises(CryptoError):
+        encrypt_cli.rotate_keys(
+            dest_home=tmp_path, new_key_id="v2", mode="rewrap", manifest_path=tmp_path / "bad1.json"
+        )
+    with pytest.raises(CryptoError):
+        encrypt_cli.rotate_keys(
+            dest_home=tmp_path, new_key_id="v1", mode="rewrap", manifest_path=tmp_path / "bad2.json"
+        )
+
+    # Compromise rekey to preapproved v3 records true previous_key_id == "v2" (not "v3"!)
+    keystore.save_local_trust(
+        tmp_path,
+        keystore.TrustConfig(
+            library_id=trust.library_id,
+            provider=trust.provider,
+            allowed_key_ids=("v1", "v2", "v3"),
+        ),
+    )
+    m_v3 = tmp_path / "rekey-v3.manifest.json"
+    inter = encrypt_cli.rotate_keys(
+        dest_home=tmp_path,
+        new_key_id="v3",
+        mode="rekey",
+        manifest_path=m_v3,
+        stop_after_table="projects",
+    )
+    assert inter["status"] == "interrupted"
+    manifest_v3 = json.loads(m_v3.read_text())
+    assert manifest_v3["previous_key_id"] == "v2"
+    # Cold cache resume finishes rekey cleanly
+    keystore.reset_provider_cache()
+    done = encrypt_cli.rotate_keys(
+        dest_home=tmp_path,
+        new_key_id="v3",
+        mode="rekey",
+        manifest_path=m_v3,
+        resume=True,
+    )
+    assert done["status"] == "rotated" and done["active_key_id"] == "v3"
+    assert encrypt_cli.verify_encrypted_library(home=tmp_path)["key_versions_observed"] == ["v3"]
+
+
+def test_finding_b_c_e_and_real_master_key_hosted_postgres_lifecycle(tmp_path, monkeypatch):
+    """End-to-end hosted Postgres test with REAL MasterKeyBackend (test provider disabled!).
+
+    Covers:
+    - Real DOCKY_KEY_PROVIDER=master-key via CLI (--postgres-env) & hosted FastAPI app
+    - Finding B: Postgres migration resume rejects edited text, same-count row replacement,
+      and changed PDF bytes without modifying destination; unchanged snapshot resumes cleanly
+    - Finding C: Hosted preapproved rewrap & rekey (interrupt, cold restart, resume, verify,
+      pre-rotation backup restore) + Master-secret replacement via recovery package into clean DB copy
+    - Finding A on Postgres: wrong library & stale recovery import rejected without mutating target DB
+    - Warm/cold reads, changed/removed DOCKY_MASTER_KEY, swapped library_keys blob
+    """
+    if not hosted.HOSTED:
+        pytest.skip("Hosted Postgres only")
+    import base64 as b64
+    import urllib.parse
+
+    import psycopg
+
+    base_dsn = os.environ["DATABASE_URL"]
+    parsed = urllib.parse.urlparse(base_dsn)
+    suffix = uuid4().hex[:8]
+    db_src = f"docky_fu_src_{suffix}"
+    db_mig = f"docky_fu_mig_{suffix}"
+    db_live = f"docky_fu_live_{suffix}"
+    db_backup_v1 = f"docky_fu_bak1_{suffix}"
+    db_new_mk = f"docky_fu_mk2_{suffix}"
+    db_other = f"docky_fu_other_{suffix}"
+    all_dbs = (db_src, db_mig, db_live, db_backup_v1, db_new_mk, db_other)
+
+    def _dsn(name: str) -> str:
+        return urllib.parse.urlunparse(parsed._replace(path="/" + name))
+
+    master_key_1 = b64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
+    master_key_2 = b64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
+    passphrase = "fictional-hosted-master-key-recovery-2026"
+
+    # Disable test-provider injection so the REAL MasterKeyBackend runs!
+    saved_provider = keystore.get_provider(hosted_mode=True)
+    keystore.set_test_provider(None)
+    keystore.reset_provider_cache()
+    monkeypatch.setenv("DOCKY_KEY_PROVIDER", "master-key")
+    monkeypatch.setenv("DOCKY_MASTER_KEY", master_key_1)
+
+    admin = psycopg.connect(base_dsn, autocommit=True)
+    try:
+        for name in all_dbs:
+            admin.execute(f'CREATE DATABASE "{name}"')
+
+        # --- Finding B: content-sensitive Postgres snapshot fingerprint on resume ---
+        src_dsn = _dsn(db_src)
+        mig_dsn = _dsn(db_mig)
+        with psycopg.connect(src_dsn) as sconn:
+            sconn.execute("""
+                CREATE TABLE workspaces(id TEXT PRIMARY KEY, name TEXT NOT NULL, rowid BIGSERIAL);
+                CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, info TEXT, source BYTEA, rowid BIGSERIAL);
+                CREATE TABLE interviews(id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+                    document TEXT NOT NULL REFERENCES projects(id), name TEXT NOT NULL, rowid BIGSERIAL);
+                CREATE TABLE revisions(project TEXT, rev INTEGER, spec TEXT, report TEXT, reviewer TEXT, approved TEXT,
+                    created TEXT DEFAULT (CURRENT_TIMESTAMP::text), PRIMARY KEY(project, rev));
+                CREATE TABLE suites(project TEXT, rev INTEGER, cases TEXT, PRIMARY KEY(project, rev));
+                CREATE TABLE jev_usage(document TEXT, batch TEXT, tokens INTEGER NOT NULL, suggestions TEXT, UNIQUE(document, batch));
+                CREATE TABLE layouts(document TEXT PRIMARY KEY, items TEXT);
+                CREATE TABLE outputs(id TEXT PRIMARY KEY, project TEXT, rev INTEGER, kind TEXT, pdf BYTEA);
+                CREATE TABLE invitations(id TEXT PRIMARY KEY, interview TEXT, rev INTEGER, digest TEXT UNIQUE,
+                    label TEXT, created DOUBLE PRECISION, expires DOUBLE PRECISION, session TEXT, revoked INTEGER DEFAULT 0,
+                    submitted DOUBLE PRECISION, pdf BYTEA, issues INTEGER, submitter TEXT,
+                    draft TEXT, draft_rev INTEGER DEFAULT 0, answers TEXT, review TEXT DEFAULT 'Pending',
+                    version INTEGER DEFAULT 0, corrected_pdf BYTEA, corrected_answers TEXT, feedback TEXT, parent TEXT);
+            """)
+            fruit_pdf = (FORMS / "fruits.pdf").read_bytes()
+            visitor_pdf = (FORMS / "visitor.pdf").read_bytes()
+            info = pdf_inspect(fruit_pdf)
+            spec = propose(info).model_dump_json()
+            wid, pid, iv = "10" * 16, "20" * 16, "30" * 16
+            sconn.execute("INSERT INTO workspaces(id,name) VALUES(%s,%s)", (wid, "Original Name"))
+            sconn.execute(
+                "INSERT INTO projects(id,name,info,source) VALUES(%s,%s,%s,%s)",
+                (pid, "fruits.pdf", json.dumps(info), fruit_pdf),
+            )
+            sconn.execute(
+                "INSERT INTO interviews(id,workspace,document,name) VALUES(%s,%s,%s,%s)",
+                (iv, wid, pid, "Main"),
+            )
+            sconn.execute(
+                "INSERT INTO revisions(project,rev,spec) VALUES(%s,1,%s)", (iv, spec)
+            )
+            sconn.execute(
+                "INSERT INTO jev_usage(document,batch,tokens,suggestions) VALUES(NULL,NULL,50,NULL)"
+            )
+            sconn.commit()
+
+        mig_manifest = tmp_path / "pg-finding-b.manifest.json"
+        inter = encrypt_cli.migrate_library(
+            source_postgres=src_dsn,
+            dest_postgres=mig_dsn,
+            manifest_path=mig_manifest,
+            stop_after_table="revisions",
+        )
+        assert inter["status"] == "interrupted"
+        # Manifest must NOT contain source values or DSN credentials
+        m_text = mig_manifest.read_text()
+        assert "Original Name" not in m_text and "fruits.pdf" not in m_text
+
+        def _dest_counts():
+            with psycopg.connect(mig_dsn) as dconn:
+                return (
+                    dconn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0],
+                    dconn.execute("SELECT COUNT(*) FROM jev_usage").fetchone()[0],
+                )
+
+        before_counts = _dest_counts()
+
+        # B1: Edit a workspace name without changing row count -> resume MUST refuse!
+        with psycopg.connect(src_dsn) as sconn:
+            sconn.execute("UPDATE workspaces SET name='Edited Name' WHERE id=%s", (wid,))
+            sconn.commit()
+        with pytest.raises(CryptoError, match="Source snapshot changed"):
+            encrypt_cli.migrate_library(
+                source_postgres=src_dsn, dest_postgres=mig_dsn, manifest_path=mig_manifest, resume=True
+            )
+        assert _dest_counts() == before_counts
+
+        # B2: Same-count row replacement (delete + insert different anonymous jev_usage tokens) -> MUST refuse!
+        with psycopg.connect(src_dsn) as sconn:
+            sconn.execute("UPDATE workspaces SET name='Original Name' WHERE id=%s", (wid,))
+            sconn.execute("DELETE FROM jev_usage")
+            sconn.execute(
+                "INSERT INTO jev_usage(document,batch,tokens,suggestions) VALUES(NULL,NULL,99,NULL)"
+            )
+            sconn.commit()
+        with pytest.raises(CryptoError, match="Source snapshot changed"):
+            encrypt_cli.migrate_library(
+                source_postgres=src_dsn, dest_postgres=mig_dsn, manifest_path=mig_manifest, resume=True
+            )
+        assert _dest_counts() == before_counts
+
+        # B3: Changed PDF bytes -> MUST refuse!
+        with psycopg.connect(src_dsn) as sconn:
+            sconn.execute("DELETE FROM jev_usage")
+            sconn.execute(
+                "INSERT INTO jev_usage(document,batch,tokens,suggestions) VALUES(NULL,NULL,50,NULL)"
+            )
+            sconn.execute("UPDATE projects SET source=%s WHERE id=%s", (visitor_pdf, pid))
+            sconn.commit()
+        with pytest.raises(CryptoError, match="Source snapshot changed"):
+            encrypt_cli.migrate_library(
+                source_postgres=src_dsn, dest_postgres=mig_dsn, manifest_path=mig_manifest, resume=True
+            )
+        assert _dest_counts() == before_counts
+
+        # Restore exact original snapshot -> resume succeeds and passes verification!
+        with psycopg.connect(src_dsn) as sconn:
+            sconn.execute("UPDATE projects SET source=%s WHERE id=%s", (fruit_pdf, pid))
+            sconn.commit()
+        done = encrypt_cli.migrate_library(
+            source_postgres=src_dsn, dest_postgres=mig_dsn, manifest_path=mig_manifest, resume=True
+        )
+        assert done["status"] == "migrated"
+        trust_mig = keystore.TrustConfig(
+            library_id=done["library_id"], provider="master-key", allowed_key_ids=("v1",)
+        )
+        assert (
+            encrypt_cli.verify_migration(
+                source_postgres=src_dsn, dest_postgres=mig_dsn, trust=trust_mig
+            )["status"]
+            == "verified"
+        )
+
+        # --- Real MasterKeyBackend through CLI (--postgres-env) & hosted FastAPI app ---
+        live_dsn = _dsn(db_live)
+        monkeypatch.setenv("LIVE_PG_DSN", live_dsn)
+        monkeypatch.setenv("DATABASE_URL", live_dsn)
+        hosted.reset_initialized()
+
+        # Init via CLI using --postgres-env (no DSN in argv)
+        assert encrypt_cli.main(["init", "--postgres-env", "LIVE_PG_DSN"]) == 0
+        with psycopg.connect(live_dsn) as lconn:
+            live_lib_id = lconn.execute("SELECT library_id FROM library_meta WHERE id=1").fetchone()[0]
+        monkeypatch.setenv("DOCKY_LIBRARY_ID", live_lib_id)
+        monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1")
+
+        # Exercise hosted FastAPI app with REAL master-key backend (warm + cold reads)
+        with TestClient(api.app, headers=HEADERS, base_url="https://testserver") as c:
+            login(c)
+            p = _upload(c, "fruits.pdf")
+            url = "/api/projects/" + p["id"]
+            tok = _send(c, url + "/links", revision=1, label="MK Live")["url"].split("#")[1]
+            orig_pdf = c.post(
+                "/fill/submit",
+                headers={"X-Invitation": tok},
+                json={"answers": {"q0": "Cherry"}, "submitter": "MK User"},
+            ).content
+            lid = c.get("/api/submissions").json()[0]["id"]
+            _send(c, f"/api/submissions/{lid}/correct", version=0, answers={"q0": "Berry"})
+            corr_pdf = c.get(f"{url}/links/{lid}/pdf").content
+            assert corr_pdf != orig_pdf
+            # Warm read succeeds
+            assert c.get(f"{url}/links/{lid}/pdf?original=true").content == orig_pdf
+            # Cold read succeeds
+            keystore.reset_provider_cache()
+            assert c.get(f"{url}/links/{lid}/pdf").content == corr_pdf
+
+            # Changing master key in warm process -> 503 immediately!
+            monkeypatch.setenv("DOCKY_MASTER_KEY", master_key_2)
+            assert c.get("/api/projects").status_code == 503
+            # Removing master key in warm process -> 503 immediately!
+            monkeypatch.delenv("DOCKY_MASTER_KEY")
+            assert c.get("/api/projects").status_code == 503
+            # Restore master key -> succeeds again
+            monkeypatch.setenv("DOCKY_MASTER_KEY", master_key_1)
+            assert c.get("/api/projects").status_code == 200
+
+            # Tampering wrapped_kek in library_keys while warm -> 503 immediately!
+            with psycopg.connect(live_dsn) as lconn:
+                orig_wk = bytes(
+                    lconn.execute("SELECT wrapped_kek FROM library_keys WHERE key_id='v1'").fetchone()[0]
+                )
+                bad_wk = bytearray(orig_wk)
+                bad_wk[-1] ^= 0xFF
+                lconn.execute("UPDATE library_keys SET wrapped_kek=%s WHERE key_id='v1'", (bytes(bad_wk),))
+                lconn.commit()
+            assert c.get("/api/projects").status_code == 503
+            with psycopg.connect(live_dsn) as lconn:
+                lconn.execute("UPDATE library_keys SET wrapped_kek=%s WHERE key_id='v1'", (orig_wk,))
+                lconn.commit()
+            assert c.get("/api/projects").status_code == 200
+
+        # Snapshot v1 backup copy of db_live into db_backup_v1 (via SQL table clone)
+        admin.execute(f'DROP DATABASE "{db_backup_v1}" WITH (FORCE)')
+        admin.execute(
+            f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{db_live}' AND pid <> pg_backend_pid()"
+        )
+        admin.execute(f'CREATE DATABASE "{db_backup_v1}" TEMPLATE "{db_live}"')
+
+        # --- Finding C: Hosted rotation requires preapproved v2 in DOCKY_ALLOWED_KEY_IDS ---
+        # Without v2 preapproved -> fails!
+        with pytest.raises(CryptoError):
+            encrypt_cli.rotate_keys(
+                dest_postgres=live_dsn,
+                new_key_id="v2",
+                mode="rewrap",
+                manifest_path=tmp_path / "pg-no-preapprove.json",
+            )
+        # Preapprove v2 in DOCKY_ALLOWED_KEY_IDS (matching operator guide) -> interrupt, cold restart, resume!
+        monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1,v2")
+        rot_manifest = tmp_path / "pg-live-rot-v2.json"
+        inter_r = encrypt_cli.rotate_keys(
+            dest_postgres=live_dsn,
+            new_key_id="v2",
+            mode="rewrap",
+            manifest_path=rot_manifest,
+            stop_after_table="projects",
+        )
+        assert inter_r["status"] == "interrupted"
+        assert json.loads(rot_manifest.read_text())["previous_key_id"] == "v1"
+        # Cold restart + mixed-version read works
+        keystore.reset_provider_cache()
+        with TestClient(api.app, headers=HEADERS, base_url="https://testserver") as c:
+            login(c)
+            assert c.get(f"{url}/links/{lid}/pdf").content == corr_pdf
+        # Resume rotation to completion
+        done_r = encrypt_cli.rotate_keys(
+            dest_postgres=live_dsn,
+            new_key_id="v2",
+            mode="rewrap",
+            manifest_path=rot_manifest,
+            resume=True,
+        )
+        assert done_r["status"] == "rotated" and done_r["active_key_id"] == "v2"
+        assert encrypt_cli.verify_encrypted_library(postgres_dsn=live_dsn)["key_versions_observed"] == ["v2"]
+
+        # Compromise rekey (v2 -> v3) with preapproved v3, interrupt, cold restart, resume
+        monkeypatch.setenv("DOCKY_ALLOWED_KEY_IDS", "v1,v2,v3")
+        rekey_manifest = tmp_path / "pg-live-rekey-v3.json"
+        inter_rk = encrypt_cli.rotate_keys(
+            dest_postgres=live_dsn,
+            new_key_id="v3",
+            mode="rekey",
+            manifest_path=rekey_manifest,
+            stop_after_table="projects",
+        )
+        assert inter_rk["status"] == "interrupted"
+        assert json.loads(rekey_manifest.read_text())["previous_key_id"] == "v2"
+        keystore.reset_provider_cache()
+        done_rk = encrypt_cli.rotate_keys(
+            dest_postgres=live_dsn,
+            new_key_id="v3",
+            mode="rekey",
+            manifest_path=rekey_manifest,
+            resume=True,
+        )
+        assert done_rk["status"] == "rotated" and done_rk["active_key_id"] == "v3"
+        assert encrypt_cli.verify_encrypted_library(postgres_dsn=live_dsn)["key_versions_observed"] == ["v3"]
+
+        # Export protected recovery package (covers v1, v2, v3)
+        live_pkg = tmp_path / "pg-live-v123.recovery.json"
+        encrypt_cli.export_recovery_package(
+            postgres_dsn=live_dsn, output_path=live_pkg, passphrase=passphrase
+        )
+
+        # --- Finding A on Postgres: wrong library rejected without mutating other DB ---
+        other_dsn = _dsn(db_other)
+        encrypt_cli.init_library(dest_postgres=other_dsn)
+        with psycopg.connect(other_dsn) as oconn:
+            other_wk_before = oconn.execute("SELECT key_id, wrapped_kek FROM library_keys").fetchall()
+        with pytest.raises(CryptoError):
+            encrypt_cli.import_recovery_package(
+                package_path=live_pkg, passphrase=passphrase, postgres_dsn=other_dsn
+            )
+        with psycopg.connect(other_dsn) as oconn:
+            assert oconn.execute("SELECT key_id, wrapped_kek FROM library_keys").fetchall() == other_wk_before
+
+        # --- Master-secret replacement: restore clean DB copy under NEW master_key_2! ---
+        admin.execute(f'DROP DATABASE "{db_new_mk}" WITH (FORCE)')
+        admin.execute(
+            f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='{db_live}' AND pid <> pg_backend_pid()"
+        )
+        admin.execute(f'CREATE DATABASE "{db_new_mk}" TEMPLATE "{db_live}"')
+        new_mk_dsn = _dsn(db_new_mk)
+
+        # Switch to master_key_2 -> before import-recovery, DB copy is locked out (503)!
+        monkeypatch.setenv("DOCKY_MASTER_KEY", master_key_2)
+        monkeypatch.setenv("DATABASE_URL", new_mk_dsn)
+        hosted.reset_initialized()
+        keystore.reset_provider_cache()
+        with TestClient(api.app, headers=HEADERS, base_url="https://testserver") as c_locked:
+            login(c_locked)
+            assert c_locked.get("/api/projects").status_code == 503
+
+        # Import recovery package under master_key_2 into clean DB copy -> re-wraps library_keys atomically!
+        imp = encrypt_cli.import_recovery_package(
+            package_path=live_pkg, passphrase=passphrase, postgres_dsn=new_mk_dsn
+        )
+        assert imp["status"] == "imported" and imp["library_id"] == live_lib_id
+        # Verify hosted app serves original & corrected PDFs byte-for-byte under master_key_2!
+        keystore.reset_provider_cache()
+        with TestClient(api.app, headers=HEADERS, base_url="https://testserver") as c_new:
+            login(c_new)
+            assert c_new.get(f"{url}/links/{lid}/pdf?original=true").content == orig_pdf
+            assert c_new.get(f"{url}/links/{lid}/pdf").content == corr_pdf
+
+        # Also verify pre-rotation v1 backup restores cleanly under master_key_2 using v1+v2+v3 package!
+        bak1_dsn = _dsn(db_backup_v1)
+        imp_v1 = encrypt_cli.import_recovery_package(
+            package_path=live_pkg, passphrase=passphrase, postgres_dsn=bak1_dsn
+        )
+        assert imp_v1["status"] == "imported"
+        assert encrypt_cli.verify_encrypted_library(postgres_dsn=bak1_dsn)["key_versions_observed"] == ["v1"]
+    finally:
+        for name in all_dbs:
+            admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.close()
+        keystore.set_test_provider(saved_provider)
+        keystore.reset_provider_cache()
+        hosted.reset_initialized()

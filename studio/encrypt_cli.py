@@ -10,7 +10,11 @@ Subcommands:
   backup           Create a consistent WAL-aware backup of an encrypted SQLite library
   verify-backup    Authenticate & decrypt every protected value in an encrypted backup
   export-recovery  Seal wrapping keys into a passphrase-protected Argon2id/AES-GCM file
-  import-recovery  Restore wrapping keys from a protected recovery file into a key store
+  import-recovery  Verify & restore wrapping keys from a protected recovery file
+
+PostgreSQL connection strings are accepted ONLY via named environment variables
+(`--postgres-env`, `--source-postgres-env`, `--dest-postgres-env`) or owner-only
+(mode 0600) connection files (`--postgres-file`, etc.), never as raw CLI arguments.
 
 Never run real migrations at app startup or inside a web request.
 """
@@ -18,12 +22,17 @@ Never run real migrations at app startup or inside a web request.
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
 import sqlite3
+import stat
+import struct
 import sys
 import tempfile
 from collections import defaultdict
@@ -38,6 +47,7 @@ from .crypto import (
     CryptoError,
     DataIntegrityError,
     KeyMismatchError,
+    KeyUnavailableError,
     compute_interview_name_hmac,
     encrypt_value,
     is_encrypted_bytes,
@@ -55,6 +65,7 @@ from .crypto import (
 )
 
 MANIFEST_VERSION = 1
+ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 MIGRATION_TABLE_ORDER = (
     "owner_account",
@@ -84,6 +95,19 @@ ROTATION_TABLE_ORDER = (
     "library_meta",
 )
 
+REKEY_TABLE_ORDER = (
+    "interviews",
+    "library_meta",
+    "workspaces",
+    "projects",
+    "revisions",
+    "suites",
+    "layouts",
+    "outputs",
+    "invitations",
+    "jev_usage",
+)
+
 PROTECTED_TEXT_COLUMNS: dict[str, tuple[str, ...]] = {
     "workspaces": ("name",),
     "projects": ("name", "info"),
@@ -108,13 +132,52 @@ PROTECTED_BLOB_COLUMNS: dict[str, tuple[str, ...]] = {
     "invitations": ("pdf", "corrected_pdf"),
 }
 
+TABLE_FINGERPRINT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "owner_account": ("id", "username", "password_hash"),
+    "owner_sessions": ("digest", "created", "seen"),
+    "owner_failures": ("attempted",),
+    "workspaces": ("id", "name"),
+    "projects": ("id", "name", "info", "source"),
+    "interviews": ("id", "workspace", "document", "name"),
+    "revisions": ("project", "rev", "spec", "report", "reviewer", "approved", "created"),
+    "suites": ("project", "rev", "cases"),
+    "layouts": ("document", "items"),
+    "outputs": ("id", "project", "rev", "kind", "pdf"),
+    "invitations": (
+        "id",
+        "interview",
+        "rev",
+        "digest",
+        "label",
+        "created",
+        "expires",
+        "session",
+        "revoked",
+        "submitted",
+        "pdf",
+        "issues",
+        "submitter",
+        "draft",
+        "draft_rev",
+        "answers",
+        "review",
+        "version",
+        "corrected_pdf",
+        "corrected_answers",
+        "feedback",
+        "parent",
+    ),
+    "jev_usage": ("id", "document", "batch", "tokens", "suggestions"),
+}
+
 
 # ---------------------------------------------------------------------------
-# Helpers: atomic JSON files, read-only connections, snapshots
+# Helpers: atomic JSON files, exclusive recovery export, credential resolution
 # ---------------------------------------------------------------------------
 
 
 def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write/replace a non-secret manifest or trust config with mode 0600."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".docky.", suffix=".tmp")
@@ -131,6 +194,105 @@ def _write_json_0600(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise
+
+
+def _write_json_0600_exclusive(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically publish a new owner-only file without overwriting existing paths or symlinks."""
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite existing path: {path}")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=".docky-rec.", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            # os.link is atomic, refuses existing files, and never follows a destination symlink.
+            os.link(tmp_name, path)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST:
+                raise FileExistsError(
+                    f"Refusing to overwrite existing path: {path}"
+                ) from None
+            if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV):
+                raise
+            # Fallback for filesystems without hard links: atomic O_CREAT|O_EXCL|O_NOFOLLOW.
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+            out_fd = os.open(path, flags, 0o600)
+            try:
+                os.fchmod(out_fd, 0o600)
+                with os.fdopen(out_fd, "wb") as out_handle:
+                    out_handle.write(raw)
+                    out_handle.flush()
+                    os.fsync(out_handle.fileno())
+            except Exception:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+
+
+def _resolve_postgres_dsn(
+    env_var: str | None, file_path: Path | None, label: str = "postgres"
+) -> str | None:
+    """Resolve a Postgres DSN strictly from an env var name or owner-only file."""
+    if env_var and file_path:
+        raise ValueError(f"Specify only one of --{label}-env or --{label}-file.")
+    if env_var:
+        if not ENV_VAR_RE.fullmatch(env_var):
+            raise ValueError(f"Invalid environment variable name for --{label}-env.")
+        dsn = os.getenv(env_var, "").strip()
+        if not dsn:
+            raise ValueError(
+                f"Environment variable {env_var} is empty or not set for --{label}-env."
+            )
+        return dsn
+    if file_path is not None:
+        if not file_path.is_file():
+            raise FileNotFoundError(f"PostgreSQL connection file not found: {file_path}")
+        mode = stat.S_IMODE(file_path.stat().st_mode)
+        if mode & 0o077:
+            raise CryptoError(
+                "PostgreSQL connection file must be owner-only (mode 0600)."
+            )
+        lines = [
+            line.strip()
+            for line in file_path.read_text("utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        if len(lines) != 1:
+            raise ValueError(
+                "PostgreSQL connection file must contain exactly one non-empty connection URI."
+            )
+        return lines[0]
+    return None
+
+
+def _connect_postgres(dsn: str):
+    """Connect to PostgreSQL while sanitizing connection errors so credentials never leak."""
+    import psycopg
+
+    try:
+        return psycopg.connect(
+            dsn,
+            connect_timeout=10,
+            prepare_threshold=None,
+            row_factory=hosted.row_factory,
+        )
+    except (psycopg.Error, ValueError, OSError) as exc:
+        raise CryptoError(
+            "Could not connect to PostgreSQL database. Check the configured connection "
+            "environment variable or file and database permissions."
+        ) from exc
 
 
 def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
@@ -160,6 +322,64 @@ def _sqlite_snapshot(source_path: Path, snap_path: Path) -> str:
     return h.hexdigest()
 
 
+def _as_bytes(val: Any) -> bytes | None:
+    if val is None:
+        return None
+    if isinstance(val, memoryview):
+        return bytes(val)
+    return bytes(val)
+
+
+def _encode_cell(val: Any) -> bytes:
+    """Unambiguous type-tagged, length-prefixed encoding for snapshot fingerprinting."""
+    if val is None:
+        return b"N"
+    if isinstance(val, bool):
+        return b"B\x01" if val else b"B\x00"
+    if isinstance(val, int):
+        raw = str(val).encode("ascii")
+        return b"I" + struct.pack(">I", len(raw)) + raw
+    if isinstance(val, float):
+        return b"F" + struct.pack(">d", val)
+    if isinstance(val, (bytes, memoryview)):
+        raw = bytes(val)
+        return b"X" + struct.pack(">I", len(raw)) + raw
+    if isinstance(val, str):
+        raw = val.encode("utf-8")
+        return b"S" + struct.pack(">I", len(raw)) + raw
+    raw = str(val).encode("utf-8")
+    return b"O" + struct.pack(">I", len(raw)) + raw
+
+
+def _compute_snapshot_fingerprint(data: dict[str, list[dict[str, Any]]]) -> str:
+    """Deterministic content-sensitive SHA-256 over all source tables, columns, and values.
+
+    Never exposes source values or per-field hashes. Detects any text edit,
+    same-count row replacement, null/empty change, metadata change, or PDF byte change.
+    """
+    h = hashlib.sha256()
+    h.update(b"docky.snapshot.v1\x00")
+    for table in MIGRATION_TABLE_ORDER:
+        cols = TABLE_FINGERPRINT_COLUMNS[table]
+        rows = data.get(table, [])
+        t_bytes = table.encode("ascii")
+        h.update(b"T" + struct.pack(">I", len(t_bytes)) + t_bytes)
+        h.update(struct.pack(">I", len(rows)))
+        encoded_rows: list[bytes] = []
+        for row in rows:
+            parts = []
+            for col in cols:
+                c_bytes = col.encode("ascii")
+                parts.append(struct.pack(">I", len(c_bytes)) + c_bytes)
+                parts.append(_encode_cell(row.get(col)))
+            encoded_rows.append(b"".join(parts))
+        # Sort by canonical row bytes so ordering is deterministic across DB scans.
+        encoded_rows.sort()
+        for r_bytes in encoded_rows:
+            h.update(b"R" + struct.pack(">I", len(r_bytes)) + r_bytes)
+    return h.hexdigest()
+
+
 @contextmanager
 def _open_source(
     *,
@@ -167,7 +387,7 @@ def _open_source(
     source_postgres: str | None = None,
     snapshot: bool = False,
 ):
-    """Yield (connection, is_postgres, fingerprint, size_bytes) without modifying source."""
+    """Yield (connection, is_postgres, size_bytes) without modifying source."""
     if bool(source_sqlite) == bool(source_postgres):
         raise ValueError("Specify exactly one of source_sqlite or source_postgres.")
     if source_sqlite is not None:
@@ -176,48 +396,32 @@ def _open_source(
             with tempfile.TemporaryDirectory(prefix="docky-snap-") as tmp:
                 os.chmod(tmp, 0o700)
                 snap_path = Path(tmp) / "snapshot.sqlite"
-                fingerprint = _sqlite_snapshot(source_sqlite, snap_path)
+                _sqlite_snapshot(source_sqlite, snap_path)
                 con = _open_sqlite_readonly(snap_path)
                 try:
-                    yield con, False, fingerprint, size_bytes
+                    yield con, False, size_bytes
                 finally:
                     con.close()
         else:
             con = _open_sqlite_readonly(source_sqlite)
             try:
-                yield con, False, "", size_bytes
+                yield con, False, size_bytes
             finally:
                 con.close()
     else:
-        import psycopg
-
         assert source_postgres is not None
-        with psycopg.connect(
-            source_postgres,
-            connect_timeout=10,
-            prepare_threshold=None,
-            row_factory=hosted.row_factory,
-        ) as conn:
+        with _connect_postgres(source_postgres) as conn:
             conn.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             try:
                 wrapped = hosted.Connection(conn)
                 size_bytes = int(
-                    wrapped.execute("SELECT pg_database_size(current_database())").fetchone()[0]
+                    wrapped.execute(
+                        "SELECT pg_database_size(current_database())"
+                    ).fetchone()[0]
                 )
-                fp = _compute_logical_fingerprint(wrapped, is_postgres=True) if snapshot else ""
-                yield wrapped, True, fp, size_bytes
+                yield wrapped, True, size_bytes
             finally:
                 conn.rollback()
-
-
-def _compute_logical_fingerprint(con, *, is_postgres: bool) -> str:
-    """Compute a non-sensitive structural fingerprint of table counts & opaque IDs."""
-    tables = storage.existing_tables(con, is_postgres=is_postgres)
-    h = hashlib.sha256()
-    for table in sorted(tables):
-        count = int(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        h.update(f"{table}:{count}\n".encode())
-    return h.hexdigest()
 
 
 @contextmanager
@@ -250,34 +454,19 @@ def _open_dest(
         finally:
             con.close()
     else:
-        import psycopg
-
         assert dest_postgres is not None
-        with psycopg.connect(
-            dest_postgres,
-            connect_timeout=10,
-            prepare_threshold=None,
-            row_factory=hosted.row_factory,
-        ) as conn:
+        with _connect_postgres(dest_postgres) as conn:
             wrapped = hosted.Connection(conn)
             if create_fresh:
-                if storage.has_library_meta(wrapped, is_postgres=True) or storage.has_domain_rows(
+                if storage.has_library_meta(
                     wrapped, is_postgres=True
-                ):
+                ) or storage.has_domain_rows(wrapped, is_postgres=True):
                     raise FileExistsError(
                         "Destination Postgres database is not empty. Use --resume or a fresh database."
                     )
                 conn.execute(storage.POSTGRES_SCHEMA)
                 conn.commit()
             yield wrapped, True
-
-
-def _as_bytes(val: Any) -> bytes | None:
-    if val is None:
-        return None
-    if isinstance(val, memoryview):
-        return bytes(val)
-    return bytes(val)
 
 
 # ---------------------------------------------------------------------------
@@ -297,14 +486,19 @@ def _read_normalized_source(con, *, is_postgres: bool) -> dict[str, list[dict[st
             ]
 
     projects = (
-        [dict(r) for r in con.execute("SELECT id, name, info, source FROM projects").fetchall()]
+        [
+            dict(r)
+            for r in con.execute("SELECT id, name, info, source FROM projects").fetchall()
+        ]
         if "projects" in tables
         else []
     )
     data["projects"] = projects
 
     if "workspaces" in tables:
-        workspaces = [dict(r) for r in con.execute("SELECT id, name FROM workspaces").fetchall()]
+        workspaces = [
+            dict(r) for r in con.execute("SELECT id, name FROM workspaces").fetchall()
+        ]
     else:
         workspaces = []
     ws_ids = {w["id"] for w in workspaces}
@@ -360,7 +554,8 @@ def _read_normalized_source(con, *, is_postgres: bool) -> dict[str, list[dict[st
 
     if "layouts" in tables:
         data["layouts"] = [
-            dict(r) for r in con.execute("SELECT document, items FROM layouts ORDER BY document").fetchall()
+            dict(r)
+            for r in con.execute("SELECT document, items FROM layouts ORDER BY document").fetchall()
         ]
 
     if "outputs" in tables:
@@ -425,7 +620,7 @@ def _read_normalized_source(con, *, is_postgres: bool) -> dict[str, list[dict[st
             ).fetchall()
             data["jev_usage"] = [
                 {
-                    "id": None,  # assigned deterministically/uniquely during migration
+                    "id": None,
                     "document": r["document"],
                     "batch": r["batch"],
                     "tokens": r["tokens"],
@@ -491,7 +686,7 @@ def dry_run_inspection(
         source_sqlite=source_sqlite,
         source_postgres=source_postgres,
         snapshot=False,
-    ) as (con, is_pg, _, size_bytes):
+    ) as (con, is_pg, size_bytes):
         tables = storage.existing_tables(con, is_postgres=is_pg)
         schema_version = (
             int(con.execute("PRAGMA user_version").fetchone()[0])
@@ -510,7 +705,9 @@ def dry_run_inspection(
             check_cols = [c for c in cols if c in existing_cols]
             if not check_cols:
                 continue
-            for row in con.execute(f"SELECT {', '.join(check_cols)} FROM {table}").fetchall():
+            for row in con.execute(
+                f"SELECT {', '.join(check_cols)} FROM {table}"
+            ).fetchall():
                 for c in check_cols:
                     val = row[c]
                     if val is None:
@@ -526,7 +723,9 @@ def dry_run_inspection(
             check_cols = [c for c in cols if c in existing_cols]
             if not check_cols:
                 continue
-            for row in con.execute(f"SELECT {', '.join(check_cols)} FROM {table}").fetchall():
+            for row in con.execute(
+                f"SELECT {', '.join(check_cols)} FROM {table}"
+            ).fetchall():
                 for c in check_cols:
                     val = _as_bytes(row[c])
                     if val is None:
@@ -540,7 +739,9 @@ def dry_run_inspection(
             encryption_state = "partial_or_ambiguous"
         elif has_meta:
             encryption_state = "encrypted"
-        elif plaintext_cells == 0 and not storage.has_domain_rows(con, is_postgres=is_pg):
+        elif plaintext_cells == 0 and not storage.has_domain_rows(
+            con, is_postgres=is_pg
+        ):
             encryption_state = "empty"
         else:
             encryption_state = "plaintext"
@@ -592,12 +793,8 @@ def dry_run_inspection(
 
 
 # ---------------------------------------------------------------------------
-# 3. migrate (snapshot -> fresh destination with restart-safe checkpoints)
+# 3. migrate (snapshot -> fresh destination with content-sensitive checkpoints)
 # ---------------------------------------------------------------------------
-
-
-def _table_insert_sqlite_or_pg(con, is_pg: bool, sql: str, params: tuple) -> None:
-    con.execute(sql, params)
 
 
 def migrate_library(
@@ -641,8 +838,9 @@ def migrate_library(
         source_sqlite=source_sqlite,
         source_postgres=source_postgres,
         snapshot=True,
-    ) as (src_con, src_is_pg, fingerprint, _):
+    ) as (src_con, src_is_pg, _):
         data = _read_normalized_source(src_con, is_postgres=src_is_pg)
+        fingerprint = _compute_snapshot_fingerprint(data)
 
         if resume:
             if not manifest_path.is_file():
@@ -731,8 +929,6 @@ def migrate_library(
                 if table in completed:
                     continue
                 rows = data[table]
-                # Make partially written table restart-safe by clearing any uncommitted
-                # or previously interrupted rows for this table before inserting in one txn.
                 dst_con.execute(f"DELETE FROM {table}")
 
                 if table == "owner_account":
@@ -970,7 +1166,9 @@ def _assert_equal(label: str, expected: Any, actual: Any) -> None:
         raise DataIntegrityError(f"Verification mismatch for {label}.")
 
 
-def _assert_json_equal(label: str, expected_raw: str | None, actual_raw: str | None) -> None:
+def _assert_json_equal(
+    label: str, expected_raw: str | None, actual_raw: str | None
+) -> None:
     if expected_raw is None and actual_raw is None:
         return
     if expected_raw is None or actual_raw is None:
@@ -994,7 +1192,7 @@ def verify_migration(
         source_sqlite=source_sqlite,
         source_postgres=source_postgres,
         snapshot=True,
-    ) as (src_con, src_is_pg, _, _):
+    ) as (src_con, src_is_pg, _):
         expected = _read_normalized_source(src_con, is_postgres=src_is_pg)
 
     verified_counts: dict[str, int] = {}
@@ -1017,7 +1215,6 @@ def verify_migration(
                     f"Destination SQLite failed foreign_key_check ({len(fk_errors)} errors)."
                 )
 
-        # Verify workspaces
         ws_rows = {
             r["id"]: dict(r)
             for r in dst_con.execute("SELECT id, name FROM workspaces").fetchall()
@@ -1034,7 +1231,6 @@ def verify_migration(
             )
         verified_counts["workspaces"] = len(ws_rows)
 
-        # Verify projects
         proj_rows = {
             r["id"]: dict(r)
             for r in dst_con.execute(
@@ -1059,12 +1255,16 @@ def verify_migration(
             _assert_json_equal(
                 "projects.info",
                 src["info"],
-                crypto.decrypt_json_str(storage.ctx_project(lib, pid, "info"), dst["info"]),
+                crypto.decrypt_json_str(
+                    storage.ctx_project(lib, pid, "info"), dst["info"]
+                ),
             )
             _assert_equal(
                 "projects.source",
                 _as_bytes(src["source"]),
-                crypto.decrypt_bytes(storage.ctx_project(lib, pid, "source"), dst["source"]),
+                crypto.decrypt_bytes(
+                    storage.ctx_project(lib, pid, "source"), dst["source"]
+                ),
             )
             info_obj = json.loads(src["info"]) if src["info"] is not None else {}
             _assert_equal(
@@ -1074,7 +1274,6 @@ def verify_migration(
             )
         verified_counts["projects"] = len(proj_rows)
 
-        # Verify interviews
         iv_rows = {
             r["id"]: dict(r)
             for r in dst_con.execute(
@@ -1092,7 +1291,9 @@ def verify_migration(
                 "interviews.name",
                 src["name"],
                 crypto.decrypt_text(
-                    storage.ctx_interview(lib, src["id"], src["workspace"], src["document"]),
+                    storage.ctx_interview(
+                        lib, src["id"], src["workspace"], src["document"]
+                    ),
                     dst["name"],
                 ),
             )
@@ -1103,7 +1304,6 @@ def verify_migration(
             )
         verified_counts["interviews"] = len(iv_rows)
 
-        # Verify revisions
         rev_rows = {
             (r["project"], r["rev"]): dict(r)
             for r in dst_con.execute(
@@ -1142,7 +1342,6 @@ def verify_migration(
             _assert_equal("revisions.created", src["created"], dst["created"])
         verified_counts["revisions"] = len(rev_rows)
 
-        # Verify suites
         suite_rows = {
             (r["project"], r["rev"]): dict(r)
             for r in dst_con.execute("SELECT project, rev, cases FROM suites").fetchall()
@@ -1159,7 +1358,6 @@ def verify_migration(
             )
         verified_counts["suites"] = len(suite_rows)
 
-        # Verify layouts
         layout_rows = {
             r["document"]: dict(r)
             for r in dst_con.execute(
@@ -1180,7 +1378,6 @@ def verify_migration(
             _assert_equal("layouts.item_count", len(items_obj), dst["item_count"])
         verified_counts["layouts"] = len(layout_rows)
 
-        # Verify outputs
         out_rows = {
             r["id"]: dict(r)
             for r in dst_con.execute(
@@ -1190,18 +1387,23 @@ def verify_migration(
         _assert_equal("outputs.count", len(expected["outputs"]), len(out_rows))
         for src in expected["outputs"]:
             dst = out_rows[src["id"]]
-            _assert_equal("outputs.meta", (src["project"], src["rev"], src["kind"]), (dst["project"], dst["rev"], dst["kind"]))
+            _assert_equal(
+                "outputs.meta",
+                (src["project"], src["rev"], src["kind"]),
+                (dst["project"], dst["rev"], dst["kind"]),
+            )
             _assert_equal(
                 "outputs.pdf",
                 _as_bytes(src["pdf"]),
                 crypto.decrypt_bytes(
-                    storage.ctx_output(lib, src["id"], src["project"], src["rev"], src["kind"]),
+                    storage.ctx_output(
+                        lib, src["id"], src["project"], src["rev"], src["kind"]
+                    ),
                     dst["pdf"],
                 ),
             )
         verified_counts["outputs"] = len(out_rows)
 
-        # Verify invitations
         inv_rows = {
             r["id"]: dict(r)
             for r in dst_con.execute("SELECT * FROM invitations").fetchall()
@@ -1252,7 +1454,6 @@ def verify_migration(
                 )
         verified_counts["invitations"] = len(inv_rows)
 
-        # Verify jev_usage (including anonymous token rows)
         jev_dst = [
             dict(r)
             for r in dst_con.execute(
@@ -1278,7 +1479,9 @@ def verify_migration(
                     "jev_usage.suggestions",
                     src["suggestions"],
                     crypto.decrypt_json_str(
-                        storage.ctx_jev_usage(lib, dst["id"], src["document"], src["batch"]),
+                        storage.ctx_jev_usage(
+                            lib, dst["id"], src["document"], src["batch"]
+                        ),
                         dst["suggestions"],
                     ),
                 )
@@ -1295,6 +1498,50 @@ def verify_migration(
 # ---------------------------------------------------------------------------
 
 
+def _used_key_ids_in_db(con) -> set[str]:
+    """Return every key_id already present in library_meta, library_keys, or stored envelopes."""
+    used: set[str] = set()
+    meta = con.execute(
+        "SELECT active_key_id, key_check, hmac_key_envelope FROM library_meta WHERE id=1"
+    ).fetchone()
+    if meta:
+        used.add(str(meta["active_key_id"]))
+        used.add(unpack_text(meta["key_check"]).key_id)
+        used.add(unpack_text(meta["hmac_key_envelope"]).key_id)
+    for row in con.execute("SELECT key_id FROM library_keys").fetchall():
+        used.add(str(row[0]))
+    for table, cols in PROTECTED_TEXT_COLUMNS.items():
+        for row in con.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall():
+            for col in cols:
+                if row[col] is not None:
+                    used.add(unpack_text(row[col]).key_id)
+    for table, cols in PROTECTED_BLOB_COLUMNS.items():
+        for row in con.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall():
+            for col in cols:
+                b = _as_bytes(row[col])
+                if b is not None:
+                    used.add(unpack_binary(b).key_id)
+    return used
+
+
+def _ensure_key_id_unused(
+    con, lib: str, new_key_id: str, active_provider: keystore.KeyProvider
+) -> None:
+    if new_key_id in _used_key_ids_in_db(con):
+        raise CryptoError(
+            f"Key ID {new_key_id!r} has already been used in this library. Choose a fresh key ID."
+        )
+    if not active_provider.uses_wrapped_kek_storage:
+        try:
+            active_provider.get_kek(lib, new_key_id)
+        except KeyUnavailableError:
+            return
+        raise CryptoError(
+            f"Key ID {new_key_id!r} already exists in the key store for this library. "
+            "Choose a fresh key ID."
+        )
+
+
 def rotate_keys(
     *,
     dest_home: Path | None = None,
@@ -1307,7 +1554,12 @@ def rotate_keys(
     trust: keystore.TrustConfig | None = None,
     stop_after_table: str | None = None,
 ) -> dict[str, Any]:
-    """Rotate wrapping keys (rewrap) or re-encrypt all DEKs + HMAC key (rekey)."""
+    """Rotate wrapping keys (rewrap) or re-encrypt all DEKs + HMAC key (rekey).
+
+    Distinguishes authorization (`allowed_key_ids`) from prior key use so
+    preapproved unused key IDs work as documented in the operator guide while
+    actual key-ID reuse is rejected.
+    """
     if mode not in ("rewrap", "rekey"):
         raise ValueError("mode must be 'rewrap' or 'rekey'.")
     validate_key_id(new_key_id)
@@ -1317,6 +1569,8 @@ def rotate_keys(
             manifest_path = dest_home / f"rotation-{new_key_id}.manifest.json"
         else:
             raise ValueError("Provide --manifest when rotating Postgres keys.")
+
+    table_order = REKEY_TABLE_ORDER if mode == "rekey" else ROTATION_TABLE_ORDER
 
     with _open_dest(
         dest_home=dest_home, dest_postgres=dest_postgres, create_fresh=False
@@ -1347,21 +1601,36 @@ def rotate_keys(
                 or manifest.get("new_key_id") != new_key_id
                 or manifest.get("mode") != mode
             ):
-                raise CryptoError("Rotation manifest does not match target library or options.")
+                raise CryptoError(
+                    "Rotation manifest does not match target library or options."
+                )
+            previous_key_id = str(manifest.get("previous_key_id", ""))
+            if (
+                not previous_key_id
+                or previous_key_id == new_key_id
+                or previous_key_id not in crypto.allowed_key_ids
+                or new_key_id not in crypto.allowed_key_ids
+            ):
+                raise KeyMismatchError(
+                    "Both previous and new key IDs must remain approved during rotation resume."
+                )
             completed = set(manifest.get("completed_tables", []))
-            wrapped_map = storage._load_wrapped_keks(con) if active_provider.uses_wrapped_kek_storage else {}
+            wrapped_map = (
+                storage._load_wrapped_keks(con)
+                if active_provider.uses_wrapped_kek_storage
+                else {}
+            )
+            crypto._wrapped_keks.update(wrapped_map)
             new_kek = active_provider.get_kek(
                 lib, new_key_id, wrapped_kek=wrapped_map.get(new_key_id)
             )
-            # For rekey resume, read the already-rotated or staged HMAC key from library_meta
-            if mode == "rekey":
-                new_hmac_key = crypto._hmac_key
-            else:
-                new_hmac_key = crypto._hmac_key
         else:
-            if new_key_id in crypto.allowed_key_ids:
-                raise CryptoError(
-                    f"Key ID {new_key_id!r} is already in allowed_key_ids. Choose a new key ID."
+            previous_key_id = crypto.active_key_id
+            _ensure_key_id_unused(con, lib, new_key_id, active_provider)
+            if hosted_mode and new_key_id not in crypto.allowed_key_ids:
+                raise KeyMismatchError(
+                    f"Preapprove {new_key_id!r} in DOCKY_ALLOWED_KEY_IDS alongside "
+                    f"{previous_key_id!r} before starting hosted rotation."
                 )
             new_kek, new_wrapped_kek = active_provider.create_kek(lib, new_key_id)
             if new_wrapped_kek is not None:
@@ -1381,62 +1650,13 @@ def rotate_keys(
                         allowed_key_ids=new_allowed,
                     ),
                 )
-            if mode == "rekey":
-                new_hmac_key = os.urandom(KEY_BYTES)
-                # Persist new HMAC key and active_key_id early in a single txn alongside
-                # recomputing all interview name_hmacs so resume stays consistent!
-                enc_kc = pack_text(
-                    encrypt_value(
-                        key_check_plaintext(lib),
-                        storage.ctx_key_check(lib),
-                        new_kek,
-                        new_key_id,
-                    )
-                )
-                enc_hk = pack_text(
-                    encrypt_value(
-                        new_hmac_key, storage.ctx_hmac_key(lib), new_kek, new_key_id
-                    )
-                )
-                # Recompute all interviews.name_hmac atomically with new HMAC key
-                iv_rows = con.execute(
-                    "SELECT id, workspace, document, name FROM interviews"
-                ).fetchall()
-                for iv in iv_rows:
-                    plain_name = crypto.decrypt_text(
-                        storage.ctx_interview(lib, iv["id"], iv["workspace"], iv["document"]),
-                        iv["name"],
-                    )
-                    new_hmac = compute_interview_name_hmac(
-                        new_hmac_key, lib, iv["document"], plain_name or ""
-                    )
-                    new_enc_name = pack_text(
-                        encrypt_value(
-                            (plain_name or "").encode("utf-8"),
-                            storage.ctx_interview(
-                                lib, iv["id"], iv["workspace"], iv["document"]
-                            ),
-                            new_kek,
-                            new_key_id,
-                        )
-                    )
-                    con.execute(
-                        "UPDATE interviews SET name=?, name_hmac=? WHERE id=?",
-                        (new_enc_name, new_hmac, iv["id"]),
-                    )
-                con.execute(
-                    "UPDATE library_meta SET active_key_id=?, key_check=?, hmac_key_envelope=? WHERE id=1",
-                    (new_key_id, enc_kc, enc_hk),
-                )
-                crypto._hmac_key = new_hmac_key
-                crypto.active_key_id = new_key_id
             _commit()
             completed = set()
             manifest = {
                 "manifest_version": MANIFEST_VERSION,
                 "state": "in_progress",
                 "library_id": lib,
-                "previous_key_id": crypto.active_key_id,
+                "previous_key_id": previous_key_id,
                 "new_key_id": new_key_id,
                 "allowed_key_ids": list(crypto.allowed_key_ids),
                 "mode": mode,
@@ -1489,7 +1709,97 @@ def rotate_keys(
             assert plain is not None
             return pack_binary(encrypt_value(plain, ctx, new_kek, new_key_id)), True
 
-        for table in ROTATION_TABLE_ORDER:
+        def _rotate_local_jev_key() -> int:
+            if hosted_mode or dest_home is None:
+                return 0
+            jpath = jev.key_file(dest_home)
+            if not jpath.is_file():
+                return 0
+            raw_j = jpath.read_text("ascii").strip()
+            if not is_encrypted_text(raw_j):
+                return 0
+            new_j, j_changed = transform_text(
+                raw_j, storage.ctx_local_secret(lib, "jev")
+            )
+            if j_changed and new_j is not None:
+                fd, tmp = tempfile.mkstemp(dir=dest_home, prefix=".jev.", suffix=".tmp")
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="ascii") as h:
+                        h.write(new_j)
+                        h.flush()
+                        os.fsync(h.fileno())
+                    os.replace(tmp, jpath)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                return 1
+            return 0
+
+        # In rekey mode, rotate HMAC key + interviews.name_hmac + library_meta atomically
+        # as the first checkpointed step so interruption & cold resume remain 100% consistent.
+        if mode == "rekey" and (
+            "interviews" not in completed or "library_meta" not in completed
+        ):
+            new_hmac_key = os.urandom(KEY_BYTES)
+            iv_rows = con.execute(
+                "SELECT id, workspace, document, name FROM interviews"
+            ).fetchall()
+            for iv in iv_rows:
+                ctx_iv = storage.ctx_interview(
+                    lib, iv["id"], iv["workspace"], iv["document"]
+                )
+                plain_name = crypto.decrypt_text(ctx_iv, iv["name"]) or ""
+                new_hmac = compute_interview_name_hmac(
+                    new_hmac_key, lib, iv["document"], plain_name
+                )
+                new_enc_name = pack_text(
+                    encrypt_value(plain_name.encode("utf-8"), ctx_iv, new_kek, new_key_id)
+                )
+                con.execute(
+                    "UPDATE interviews SET name=?, name_hmac=? WHERE id=?",
+                    (new_enc_name, new_hmac, iv["id"]),
+                )
+            enc_kc = pack_text(
+                encrypt_value(
+                    key_check_plaintext(lib),
+                    storage.ctx_key_check(lib),
+                    new_kek,
+                    new_key_id,
+                )
+            )
+            enc_hk = pack_text(
+                encrypt_value(
+                    new_hmac_key, storage.ctx_hmac_key(lib), new_kek, new_key_id
+                )
+            )
+            con.execute(
+                "UPDATE library_meta SET active_key_id=?, key_check=?, hmac_key_envelope=? WHERE id=1",
+                (new_key_id, enc_kc, enc_hk),
+            )
+            meta_updates = 2 + _rotate_local_jev_key()
+            _commit()
+            crypto._hmac_key = new_hmac_key
+            crypto.active_key_id = new_key_id
+            completed.update({"interviews", "library_meta"})
+            manifest["completed_tables"] = [t for t in table_order if t in completed]
+            manifest["updated_values"]["interviews"] = len(iv_rows)
+            manifest["updated_values"]["library_meta"] = meta_updates
+            _write_json_0600(manifest_path, manifest)
+            if stop_after_table in ("interviews", "library_meta"):
+                return {
+                    "status": "interrupted",
+                    "stopped_after_table": stop_after_table,
+                    "library_id": lib,
+                    "previous_key_id": previous_key_id,
+                    "new_key_id": new_key_id,
+                    "manifest": str(manifest_path),
+                }
+
+        for table in table_order:
             if table in completed:
                 continue
             updated_count = 0
@@ -1500,14 +1810,24 @@ def rotate_keys(
                         r["name"], storage.ctx_workspace(lib, r["id"])
                     )
                     if changed:
-                        con.execute("UPDATE workspaces SET name=? WHERE id=?", (val, r["id"]))
+                        con.execute(
+                            "UPDATE workspaces SET name=? WHERE id=?", (val, r["id"])
+                        )
                         updated_count += 1
             elif table == "projects":
-                for r in con.execute("SELECT id, name, info, source FROM projects").fetchall():
+                for r in con.execute(
+                    "SELECT id, name, info, source FROM projects"
+                ).fetchall():
                     pid = r["id"]
-                    n_val, c1 = transform_text(r["name"], storage.ctx_project(lib, pid, "name"))
-                    i_val, c2 = transform_text(r["info"], storage.ctx_project(lib, pid, "info"))
-                    s_val, c3 = transform_bytes(r["source"], storage.ctx_project(lib, pid, "source"))
+                    n_val, c1 = transform_text(
+                        r["name"], storage.ctx_project(lib, pid, "name")
+                    )
+                    i_val, c2 = transform_text(
+                        r["info"], storage.ctx_project(lib, pid, "info")
+                    )
+                    s_val, c3 = transform_bytes(
+                        r["source"], storage.ctx_project(lib, pid, "source")
+                    )
                     if c1 or c2 or c3:
                         con.execute(
                             "UPDATE projects SET name=?, info=?, source=? WHERE id=?",
@@ -1520,10 +1840,14 @@ def rotate_keys(
                 ).fetchall():
                     val, changed = transform_text(
                         r["name"],
-                        storage.ctx_interview(lib, r["id"], r["workspace"], r["document"]),
+                        storage.ctx_interview(
+                            lib, r["id"], r["workspace"], r["document"]
+                        ),
                     )
                     if changed:
-                        con.execute("UPDATE interviews SET name=? WHERE id=?", (val, r["id"]))
+                        con.execute(
+                            "UPDATE interviews SET name=? WHERE id=?", (val, r["id"])
+                        )
                         updated_count += 1
             elif table == "revisions":
                 for r in con.execute(
@@ -1568,13 +1892,19 @@ def rotate_keys(
                         )
                         updated_count += 1
             elif table == "outputs":
-                for r in con.execute("SELECT id, project, rev, kind, pdf FROM outputs").fetchall():
+                for r in con.execute(
+                    "SELECT id, project, rev, kind, pdf FROM outputs"
+                ).fetchall():
                     val, changed = transform_bytes(
                         r["pdf"],
-                        storage.ctx_output(lib, r["id"], r["project"], r["rev"], r["kind"]),
+                        storage.ctx_output(
+                            lib, r["id"], r["project"], r["rev"], r["kind"]
+                        ),
                     )
                     if changed:
-                        con.execute("UPDATE outputs SET pdf=? WHERE id=?", (val, r["id"]))
+                        con.execute(
+                            "UPDATE outputs SET pdf=? WHERE id=?", (val, r["id"])
+                        )
                         updated_count += 1
             elif table == "invitations":
                 for r in con.execute(
@@ -1583,7 +1913,14 @@ def rotate_keys(
                 ).fetchall():
                     iid, iv, rev = r["id"], r["interview"], r["rev"]
                     updates = {}
-                    for col in ("label", "submitter", "draft", "answers", "corrected_answers", "feedback"):
+                    for col in (
+                        "label",
+                        "submitter",
+                        "draft",
+                        "answers",
+                        "corrected_answers",
+                        "feedback",
+                    ):
                         val, ch = transform_text(
                             r[col], storage.ctx_invitation(lib, iid, iv, rev, col)
                         )
@@ -1627,31 +1964,11 @@ def rotate_keys(
                     "UPDATE library_meta SET active_key_id=?, key_check=?, hmac_key_envelope=? WHERE id=1",
                     (new_key_id, kc_val, hk_val),
                 )
-                updated_count += int(c1) + int(c2)
-                # Also rotate local encrypted jev.key if present
-                if not hosted_mode and dest_home is not None:
-                    jpath = jev.key_file(dest_home)
-                    if jpath.is_file():
-                        raw_j = jpath.read_text("ascii").strip()
-                        if is_encrypted_text(raw_j):
-                            new_j, j_changed = transform_text(
-                                raw_j, storage.ctx_local_secret(lib, "jev")
-                            )
-                            if j_changed and new_j is not None:
-                                fd, tmp = tempfile.mkstemp(
-                                    dir=dest_home, prefix=".jev.", suffix=".tmp"
-                                )
-                                os.fchmod(fd, 0o600)
-                                with os.fdopen(fd, "w", encoding="ascii") as h:
-                                    h.write(new_j)
-                                os.replace(tmp, jpath)
-                                updated_count += 1
+                updated_count += int(c1) + int(c2) + _rotate_local_jev_key()
 
             _commit()
             completed.add(table)
-            manifest["completed_tables"] = [
-                t for t in ROTATION_TABLE_ORDER if t in completed
-            ]
+            manifest["completed_tables"] = [t for t in table_order if t in completed]
             manifest["updated_values"][table] = updated_count
             _write_json_0600(manifest_path, manifest)
 
@@ -1660,6 +1977,7 @@ def rotate_keys(
                     "status": "interrupted",
                     "stopped_after_table": table,
                     "library_id": lib,
+                    "previous_key_id": previous_key_id,
                     "new_key_id": new_key_id,
                     "manifest": str(manifest_path),
                 }
@@ -1670,6 +1988,7 @@ def rotate_keys(
             "status": "rotated",
             "mode": mode,
             "library_id": lib,
+            "previous_key_id": previous_key_id,
             "active_key_id": new_key_id,
             "allowed_key_ids": list(crypto.allowed_key_ids),
             "updated_values": manifest["updated_values"],
@@ -1692,12 +2011,13 @@ def backup_sqlite_library(
     source_db = home / "studio.sqlite"
     if not source_db.is_file():
         raise FileNotFoundError(f"Library database not found: {source_db}")
-    if dest_backup.exists():
+    if dest_backup.exists() or dest_backup.is_symlink():
         raise FileExistsError(f"Backup destination already exists: {dest_backup}")
-    # Verify library key check before backing up.
     con = _open_sqlite_readonly(source_db)
     try:
-        crypto = storage.open_library(con, home=home, hosted_mode=False, provider=provider)
+        crypto = storage.open_library(
+            con, home=home, hosted_mode=False, provider=provider
+        )
     finally:
         con.close()
     dest_backup.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1729,15 +2049,8 @@ def verify_encrypted_library(
         con = _open_sqlite_readonly(target_db)
         close_fn = con.close
     else:
-        import psycopg
-
         assert postgres_dsn is not None
-        raw = psycopg.connect(
-            postgres_dsn,
-            connect_timeout=10,
-            prepare_threshold=None,
-            row_factory=hosted.row_factory,
-        )
+        raw = _connect_postgres(postgres_dsn)
         con = hosted.Connection(raw)
         close_fn = raw.close
 
@@ -1787,17 +2100,27 @@ def verify_encrypted_library(
         ).fetchall()
         for r in rows:
             plain = note_text(
-                r["name"], storage.ctx_interview(lib, r["id"], r["workspace"], r["document"])
+                r["name"],
+                storage.ctx_interview(lib, r["id"], r["workspace"], r["document"]),
             )
             if crypto.interview_name_hmac(r["document"], plain) != r["name_hmac"]:
                 raise DataIntegrityError("interviews.name_hmac verification failed.")
         checked["interviews"] = len(rows)
 
-        rows = con.execute("SELECT project, rev, spec, report, reviewer FROM revisions").fetchall()
+        rows = con.execute(
+            "SELECT project, rev, spec, report, reviewer FROM revisions"
+        ).fetchall()
         for r in rows:
-            note_text(r["spec"], storage.ctx_revision(lib, r["project"], r["rev"], "spec"))
-            note_text(r["report"], storage.ctx_revision(lib, r["project"], r["rev"], "report"))
-            note_text(r["reviewer"], storage.ctx_revision(lib, r["project"], r["rev"], "reviewer"))
+            note_text(
+                r["spec"], storage.ctx_revision(lib, r["project"], r["rev"], "spec")
+            )
+            note_text(
+                r["report"], storage.ctx_revision(lib, r["project"], r["rev"], "report")
+            )
+            note_text(
+                r["reviewer"],
+                storage.ctx_revision(lib, r["project"], r["rev"], "reviewer"),
+            )
         checked["revisions"] = len(rows)
 
         rows = con.execute("SELECT project, rev, cases FROM suites").fetchall()
@@ -1813,7 +2136,8 @@ def verify_encrypted_library(
         rows = con.execute("SELECT id, project, rev, kind, pdf FROM outputs").fetchall()
         for r in rows:
             note_bytes(
-                r["pdf"], storage.ctx_output(lib, r["id"], r["project"], r["rev"], r["kind"])
+                r["pdf"],
+                storage.ctx_output(lib, r["id"], r["project"], r["rev"], r["kind"]),
             )
         checked["outputs"] = len(rows)
 
@@ -1823,7 +2147,14 @@ def verify_encrypted_library(
         ).fetchall()
         for r in rows:
             iid, iv, rev = r["id"], r["interview"], r["rev"]
-            for col in ("label", "submitter", "draft", "answers", "corrected_answers", "feedback"):
+            for col in (
+                "label",
+                "submitter",
+                "draft",
+                "answers",
+                "corrected_answers",
+                "feedback",
+            ):
                 note_text(r[col], storage.ctx_invitation(lib, iid, iv, rev, col))
             for col in ("pdf", "corrected_pdf"):
                 note_bytes(r[col], storage.ctx_invitation(lib, iid, iv, rev, col))
@@ -1855,6 +2186,36 @@ def verify_encrypted_library(
 # ---------------------------------------------------------------------------
 
 
+class _StagedRecoveryProvider(keystore.KeyProvider):
+    """Ephemeral read-only provider used solely to stage-verify a backup before mutation."""
+
+    name = "_staged-recovery"
+    uses_wrapped_kek_storage = False
+
+    def __init__(self, library_id: str, keys: dict[str, bytes]) -> None:
+        self._library_id = library_id
+        self._keys = dict(keys)
+
+    def get_kek(
+        self,
+        library_id: str,
+        key_id: str,
+        wrapped_kek: bytes | None = None,
+    ) -> bytes:
+        if library_id != self._library_id or key_id not in self._keys:
+            raise KeyMismatchError("Staged recovery package does not cover this key.")
+        return self._keys[key_id]
+
+    def create_kek(self, library_id: str, key_id: str) -> tuple[bytes, bytes | None]:
+        raise RuntimeError("Staged recovery provider is read-only.")
+
+    def import_kek(self, library_id: str, key_id: str, kek: bytes) -> bytes | None:
+        raise RuntimeError("Staged recovery provider is read-only.")
+
+    def delete_kek(self, library_id: str, key_id: str) -> None:
+        raise RuntimeError("Staged recovery provider is read-only.")
+
+
 def export_recovery_package(
     *,
     home: Path | None = None,
@@ -1864,7 +2225,9 @@ def export_recovery_package(
     provider: keystore.KeyProvider | None = None,
     trust: keystore.TrustConfig | None = None,
 ) -> dict[str, Any]:
-    """Export all approved library wrapping keys into an Argon2id/AES-GCM file."""
+    """Export all approved library wrapping keys into a new exclusive 0600 Argon2id/AES-GCM file."""
+    if output_path.exists() or output_path.is_symlink():
+        raise FileExistsError(f"Refusing to overwrite existing path: {output_path}")
     hosted_mode = postgres_dsn is not None
     with _open_dest(dest_home=home, dest_postgres=postgres_dsn, create_fresh=False) as (
         con,
@@ -1889,7 +2252,7 @@ def export_recovery_package(
             for kid in crypto.allowed_key_ids
         }
     pkg = seal_recovery_package(crypto.library_id, keys, passphrase)
-    _write_json_0600(output_path, pkg)
+    _write_json_0600_exclusive(output_path, pkg)
     return {
         "status": "exported",
         "library_id": crypto.library_id,
@@ -1905,47 +2268,184 @@ def import_recovery_package(
     home: Path | None = None,
     postgres_dsn: str | None = None,
     provider: keystore.KeyProvider | None = None,
+    trust: keystore.TrustConfig | None = None,
 ) -> dict[str, Any]:
-    """Restore wrapping keys from a protected recovery file into the target key store."""
+    """Validate and restore wrapping keys into an existing clean backup copy.
+
+    Performs full staged verification against the target database before
+    modifying any key store, trust file, cache, or database row. Rejects wrong
+    libraries, stale packages, conflicting keys/trust, and missing targets.
+    Verifies with cold caches before reporting success.
+    """
+    if bool(home) == bool(postgres_dsn):
+        raise ValueError(
+            "Specify exactly one existing restore target (--home or --postgres-env/--postgres-file)."
+        )
+    hosted_mode = postgres_dsn is not None
+    if not hosted_mode:
+        assert home is not None
+        target_sqlite = home / "studio.sqlite"
+        if not target_sqlite.is_file():
+            raise FileNotFoundError(
+                f"Target SQLite database not found in restore directory: {target_sqlite}"
+            )
+    else:
+        target_sqlite = None
+
+    # 1. Authenticate recovery package in memory (zero side effects).
     pkg = json.loads(package_path.read_text("utf-8"))
     library_id, keys = open_recovery_package(pkg, passphrase)
-    hosted_mode = postgres_dsn is not None
+    pkg_key_ids = tuple(sorted(keys))
     active_provider = provider or keystore.get_provider(hosted_mode)
-    wrapped_map: dict[str, bytes] = {}
-    for kid, kek in sorted(keys.items()):
-        wrapped = active_provider.import_kek(library_id, kid, kek)
-        if wrapped is not None:
-            wrapped_map[kid] = wrapped
 
-    key_ids = tuple(sorted(keys))
-    if not hosted_mode and home is not None:
-        keystore.save_local_trust(
-            home,
-            keystore.TrustConfig(
-                library_id=library_id,
-                provider=active_provider.name,
-                allowed_key_ids=key_ids,
-            ),
+    # 2. Read target metadata & check independent trust bindings (strictly read-only).
+    if not hosted_mode:
+        assert target_sqlite is not None and home is not None
+        rcon = _open_sqlite_readonly(target_sqlite)
+        try:
+            if not storage.has_library_meta(rcon, is_postgres=False):
+                raise KeyMismatchError("Target SQLite database is not an encrypted library.")
+            meta = rcon.execute(
+                "SELECT library_id, active_key_id FROM library_meta WHERE id=1"
+            ).fetchone()
+        finally:
+            rcon.close()
+        target_lib_id = str(meta["library_id"])
+        target_active_key_id = str(meta["active_key_id"])
+        existing_trust = trust or keystore.load_local_trust(home)
+    else:
+        assert postgres_dsn is not None
+        with _connect_postgres(postgres_dsn) as pconn:
+            wrapped_con = hosted.Connection(pconn)
+            if not storage.has_library_meta(wrapped_con, is_postgres=True):
+                raise KeyMismatchError(
+                    "Target PostgreSQL database is not an encrypted library."
+                )
+            meta = wrapped_con.execute(
+                "SELECT library_id, active_key_id FROM library_meta WHERE id=1"
+            ).fetchone()
+            existing_wrapped = storage._load_wrapped_keks(wrapped_con)
+            pconn.rollback()
+        target_lib_id = str(meta["library_id"])
+        target_active_key_id = str(meta["active_key_id"])
+        existing_trust = trust or keystore.load_hosted_trust(active_provider.name)
+
+    if target_lib_id != library_id:
+        raise KeyMismatchError(
+            "Recovery package library ID does not match the target database."
         )
-    if hosted_mode and postgres_dsn is not None and wrapped_map:
-        with _open_dest(dest_postgres=postgres_dsn, create_fresh=False) as (con, _):
-            for kid, blob in wrapped_map.items():
-                con.execute(
+    if target_active_key_id not in keys:
+        raise KeyMismatchError(
+            f"Recovery package does not contain the target active key ID {target_active_key_id!r}."
+        )
+    if existing_trust is not None:
+        if existing_trust.library_id != library_id:
+            raise KeyMismatchError(
+                "Existing trust configuration binds a different library ID."
+            )
+        if existing_trust.provider != active_provider.name:
+            raise KeyMismatchError(
+                "Existing trust configuration specifies a different key provider."
+            )
+        if not set(existing_trust.allowed_key_ids).issubset(keys):
+            raise KeyMismatchError(
+                "Recovery package does not cover all key IDs in the existing trust configuration."
+            )
+
+    # 3. Stage-verify key_check and decrypt EVERY protected row in isolation before mutating anything!
+    staged = _StagedRecoveryProvider(library_id, keys)
+    staged_trust = keystore.TrustConfig(
+        library_id=library_id, provider=staged.name, allowed_key_ids=pkg_key_ids
+    )
+    verify_encrypted_library(
+        sqlite_path=target_sqlite,
+        postgres_dsn=postgres_dsn,
+        provider=staged,
+        trust=staged_trust,
+    )
+
+    # 4. Detect conflicting keys before modifying store/database; permit safe reuse of identical keys.
+    if not active_provider.uses_wrapped_kek_storage:
+        to_import: list[tuple[str, bytes]] = []
+        for kid in pkg_key_ids:
+            kek = keys[kid]
+            try:
+                existing_kek = active_provider.get_kek(library_id, kid)
+            except KeyUnavailableError:
+                to_import.append((kid, kek))
+                continue
+            if not secrets.compare_digest(existing_kek, kek):
+                raise KeyMismatchError(
+                    f"Conflicting wrapping key already exists in key store for {kid!r}."
+                )
+        # 5a. Import missing keys first; publish local trust LAST so partial failure is safe to retry.
+        for kid, kek in to_import:
+            active_provider.import_kek(library_id, kid, kek)
+        final_trust = keystore.TrustConfig(
+            library_id=library_id,
+            provider=active_provider.name,
+            allowed_key_ids=pkg_key_ids,
+        )
+        if not hosted_mode and home is not None:
+            keystore.save_local_trust(home, final_trust)
+    else:
+        assert postgres_dsn is not None
+        # Check for conflicting wrapped keys that unwrap under the CURRENT backend to a different KEK.
+        for kid in pkg_key_ids:
+            blob = existing_wrapped.get(kid)
+            if blob is None:
+                continue
+            try:
+                unwrapped = active_provider.get_kek(library_id, kid, wrapped_kek=blob)
+            except (KeyMismatchError, KeyUnavailableError):
+                # Existing blob was wrapped under a different master key; staged verification
+                # already proved pkg_keys decrypts the target database cleanly.
+                continue
+            if not secrets.compare_digest(unwrapped, keys[kid]):
+                raise KeyMismatchError(
+                    f"Conflicting wrapped key already exists in library_keys for {kid!r}."
+                )
+        # Wrap all keys in memory first, then commit library_keys atomically in one transaction.
+        new_wrapped: dict[str, bytes] = {}
+        for kid in pkg_key_ids:
+            blob = active_provider.import_kek(library_id, kid, keys[kid])
+            if blob is None:
+                raise KeyUnavailableError("Key provider did not return a wrapped key blob.")
+            new_wrapped[kid] = blob
+        with _connect_postgres(postgres_dsn) as pconn, pconn.transaction():
+            wcon = hosted.Connection(pconn)
+            for kid, blob in new_wrapped.items():
+                wcon.execute(
                     "INSERT INTO library_keys(key_id, wrapped_kek) VALUES(?, ?) "
                     "ON CONFLICT(key_id) DO UPDATE SET wrapped_kek=excluded.wrapped_kek",
                     (kid, blob),
                 )
-            con.conn.commit()
+        final_trust = keystore.TrustConfig(
+            library_id=library_id,
+            provider=active_provider.name,
+            allowed_key_ids=pkg_key_ids,
+        )
+
+    # 6. Cold-cache verification before reporting success.
+    active_provider.clear_cache()
+    verified = verify_encrypted_library(
+        home=home if not hosted_mode else None,
+        sqlite_path=target_sqlite,
+        postgres_dsn=postgres_dsn,
+        provider=active_provider,
+        trust=final_trust,
+    )
     return {
         "status": "imported",
         "library_id": library_id,
         "provider": active_provider.name,
-        "allowed_key_ids": list(key_ids),
+        "allowed_key_ids": list(pkg_key_ids),
+        "verified_counts": verified["counts"],
     }
 
 
 # ---------------------------------------------------------------------------
-# CLI entrypoint
+# CLI entrypoint (credentials resolved strictly from env vars or 0600 files)
 # ---------------------------------------------------------------------------
 
 
@@ -1968,38 +2468,49 @@ def _read_passphrase(confirm: bool, from_stdin: bool) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m studio.encrypt_cli",
-        description="Docky encryption maintenance CLI (init, dry-run, migrate, verify, rotate, backup, recovery).",
+        description=(
+            "Docky encryption maintenance CLI (init, dry-run, migrate, verify, "
+            "rotate, backup, verify-backup, export-recovery, import-recovery). "
+            "Pass PostgreSQL connections via --postgres-env or --postgres-file, never raw DSNs."
+        ),
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Provision a brand-new empty encrypted library")
     p_init.add_argument("--home", type=Path, help="Local DOCKY_HOME directory")
-    p_init.add_argument("--postgres", help="Destination Postgres DSN")
+    p_init.add_argument("--postgres-env", help="Env var name holding destination Postgres URI")
+    p_init.add_argument("--postgres-file", type=Path, help="Mode-0600 file holding destination Postgres URI")
     p_init.add_argument("--key-id", default="v1", help="Initial wrapping key ID (default: v1)")
 
     p_dry = sub.add_parser("dry-run", help="Inspect an existing library strictly read-only")
     p_dry.add_argument("--source-sqlite", type=Path, help="Source SQLite database path")
-    p_dry.add_argument("--source-postgres", help="Source Postgres DSN")
+    p_dry.add_argument("--source-postgres-env", help="Env var name holding source Postgres URI")
+    p_dry.add_argument("--source-postgres-file", type=Path, help="Mode-0600 file holding source Postgres URI")
     p_dry.add_argument("--dest-home", type=Path, help="Optional destination dir for free-space check")
 
     p_mig = sub.add_parser("migrate", help="Migrate an unencrypted snapshot to a fresh encrypted target")
     p_mig.add_argument("--source-sqlite", type=Path)
-    p_mig.add_argument("--source-postgres")
+    p_mig.add_argument("--source-postgres-env")
+    p_mig.add_argument("--source-postgres-file", type=Path)
     p_mig.add_argument("--dest-home", type=Path)
-    p_mig.add_argument("--dest-postgres")
+    p_mig.add_argument("--dest-postgres-env")
+    p_mig.add_argument("--dest-postgres-file", type=Path)
     p_mig.add_argument("--manifest", type=Path)
     p_mig.add_argument("--key-id", default="v1")
     p_mig.add_argument("--resume", action="store_true")
 
     p_ver = sub.add_parser("verify", help="Decrypt & compare every protected field against source")
     p_ver.add_argument("--source-sqlite", type=Path)
-    p_ver.add_argument("--source-postgres")
+    p_ver.add_argument("--source-postgres-env")
+    p_ver.add_argument("--source-postgres-file", type=Path)
     p_ver.add_argument("--dest-home", type=Path)
-    p_ver.add_argument("--dest-postgres")
+    p_ver.add_argument("--dest-postgres-env")
+    p_ver.add_argument("--dest-postgres-file", type=Path)
 
     p_rot = sub.add_parser("rotate", help="Rotate wrapping key (rewrap) or re-encrypt DEKs (rekey)")
     p_rot.add_argument("--home", type=Path)
-    p_rot.add_argument("--postgres")
+    p_rot.add_argument("--postgres-env")
+    p_rot.add_argument("--postgres-file", type=Path)
     p_rot.add_argument("--new-key-id", required=True)
     p_rot.add_argument("--mode", choices=("rewrap", "rekey"), default="rewrap")
     p_rot.add_argument("--manifest", type=Path)
@@ -2012,55 +2523,75 @@ def main(argv: list[str] | None = None) -> int:
     p_vbak = sub.add_parser("verify-backup", help="Authenticate & decrypt every row in an encrypted backup")
     p_vbak.add_argument("--home", type=Path)
     p_vbak.add_argument("--backup", type=Path)
-    p_vbak.add_argument("--postgres")
+    p_vbak.add_argument("--postgres-env")
+    p_vbak.add_argument("--postgres-file", type=Path)
 
-    p_exp = sub.add_parser("export-recovery", help="Seal wrapping keys into a protected recovery package")
+    p_exp = sub.add_parser("export-recovery", help="Seal wrapping keys into a new exclusive 0600 recovery package")
     p_exp.add_argument("--home", type=Path)
-    p_exp.add_argument("--postgres")
+    p_exp.add_argument("--postgres-env")
+    p_exp.add_argument("--postgres-file", type=Path)
     p_exp.add_argument("--output", type=Path, required=True)
     p_exp.add_argument("--passphrase-stdin", action="store_true")
 
-    p_imp = sub.add_parser("import-recovery", help="Restore wrapping keys from a protected recovery package")
+    p_imp = sub.add_parser("import-recovery", help="Validate & restore wrapping keys into an existing backup copy")
     p_imp.add_argument("--package", type=Path, required=True)
     p_imp.add_argument("--home", type=Path)
-    p_imp.add_argument("--postgres")
+    p_imp.add_argument("--postgres-env")
+    p_imp.add_argument("--postgres-file", type=Path)
     p_imp.add_argument("--passphrase-stdin", action="store_true")
 
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
             result = init_library(
-                dest_home=args.home, dest_postgres=args.postgres, key_id=args.key_id
+                dest_home=args.home, dest_postgres=pg, key_id=args.key_id
             )
         elif args.command == "dry-run":
+            src_pg = _resolve_postgres_dsn(
+                args.source_postgres_env, args.source_postgres_file, "source-postgres"
+            )
             result = dry_run_inspection(
                 source_sqlite=args.source_sqlite,
-                source_postgres=args.source_postgres,
+                source_postgres=src_pg,
                 dest_home=args.dest_home,
             )
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0 if result["ready_to_migrate"] else 2
         elif args.command == "migrate":
+            src_pg = _resolve_postgres_dsn(
+                args.source_postgres_env, args.source_postgres_file, "source-postgres"
+            )
+            dst_pg = _resolve_postgres_dsn(
+                args.dest_postgres_env, args.dest_postgres_file, "dest-postgres"
+            )
             result = migrate_library(
                 source_sqlite=args.source_sqlite,
-                source_postgres=args.source_postgres,
+                source_postgres=src_pg,
                 dest_home=args.dest_home,
-                dest_postgres=args.dest_postgres,
+                dest_postgres=dst_pg,
                 manifest_path=args.manifest,
                 key_id=args.key_id,
                 resume=args.resume,
             )
         elif args.command == "verify":
+            src_pg = _resolve_postgres_dsn(
+                args.source_postgres_env, args.source_postgres_file, "source-postgres"
+            )
+            dst_pg = _resolve_postgres_dsn(
+                args.dest_postgres_env, args.dest_postgres_file, "dest-postgres"
+            )
             result = verify_migration(
                 source_sqlite=args.source_sqlite,
-                source_postgres=args.source_postgres,
+                source_postgres=src_pg,
                 dest_home=args.dest_home,
-                dest_postgres=args.dest_postgres,
+                dest_postgres=dst_pg,
             )
         elif args.command == "rotate":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
             result = rotate_keys(
                 dest_home=args.home,
-                dest_postgres=args.postgres,
+                dest_postgres=pg,
                 new_key_id=args.new_key_id,
                 mode=args.mode,
                 manifest_path=args.manifest,
@@ -2069,24 +2600,27 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "backup":
             result = backup_sqlite_library(home=args.home, dest_backup=args.dest)
         elif args.command == "verify-backup":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
             result = verify_encrypted_library(
-                home=args.home, sqlite_path=args.backup, postgres_dsn=args.postgres
+                home=args.home, sqlite_path=args.backup, postgres_dsn=pg
             )
         elif args.command == "export-recovery":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
             passphrase = _read_passphrase(confirm=True, from_stdin=args.passphrase_stdin)
             result = export_recovery_package(
                 home=args.home,
-                postgres_dsn=args.postgres,
+                postgres_dsn=pg,
                 output_path=args.output,
                 passphrase=passphrase,
             )
         elif args.command == "import-recovery":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
             passphrase = _read_passphrase(confirm=False, from_stdin=args.passphrase_stdin)
             result = import_recovery_package(
                 package_path=args.package,
                 passphrase=passphrase,
                 home=args.home,
-                postgres_dsn=args.postgres,
+                postgres_dsn=pg,
             )
         else:
             raise SystemExit(2)

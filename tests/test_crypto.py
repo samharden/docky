@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import base64
-import http.server
 import json
 import os
 import stat
-import threading
 
 import pytest
 
@@ -375,100 +373,126 @@ def test_vercel_blocks_test_provider_and_hosted_fails_closed(monkeypatch):
         keystore.get_provider(hosted_mode=True)
 
 
-def test_aws_and_gcp_kms_wire_contracts_over_loopback():
-    """Verify SigV4 AWS KMS and REST GCP KMS wire protocols against a loopback stub."""
-    backend = InMemoryKMSBackend()
-    requests_seen = []
+def test_master_key_backend_contract_and_warm_cache_invalidation(monkeypatch):
+    """MasterKeyBackend validates canonical 32-byte Base64, binds context, and fails closed in warm processes."""
+    keystore.set_test_provider(None)
+    keystore.reset_provider_cache()
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
+    raw_master = os.urandom(KEY_BYTES)
+    master_b64 = base64.b64encode(raw_master).decode("ascii")
+    other_master_b64 = base64.b64encode(os.urandom(KEY_BYTES)).decode("ascii")
 
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(length).decode())
-            target = self.headers.get("X-Amz-Target", "")
-            requests_seen.append((self.path, target, dict(self.headers)))
-            if target == "TrentService.GenerateDataKey":
-                assert self.headers["Authorization"].startswith("AWS4-HMAC-SHA256 ")
-                plain, wrapped = backend.generate_data_key(body["EncryptionContext"])
-                resp = {
-                    "Plaintext": base64.b64encode(plain).decode(),
-                    "CiphertextBlob": base64.b64encode(wrapped).decode(),
-                }
-            elif target == "TrentService.Encrypt":
-                wrapped = backend.wrap_key(
-                    base64.b64decode(body["Plaintext"]), body["EncryptionContext"]
-                )
-                resp = {"CiphertextBlob": base64.b64encode(wrapped).decode()}
-            elif target == "TrentService.Decrypt":
-                plain = backend.unwrap_key(
-                    base64.b64decode(body["CiphertextBlob"]), body["EncryptionContext"]
-                )
-                resp = {"Plaintext": base64.b64encode(plain).decode()}
-            elif self.path.endswith(":encrypt"):
-                assert self.headers["Authorization"] == "Bearer test-token"
-                ctx = json.loads(
-                    base64.b64decode(body["additionalAuthenticatedData"]).decode()
-                )
-                wrapped = backend.wrap_key(base64.b64decode(body["plaintext"]), ctx)
-                resp = {"ciphertext": base64.b64encode(wrapped).decode()}
-            elif self.path.endswith(":decrypt"):
-                ctx = json.loads(
-                    base64.b64decode(body["additionalAuthenticatedData"]).decode()
-                )
-                plain = backend.unwrap_key(base64.b64decode(body["ciphertext"]), ctx)
-                resp = {"plaintext": base64.b64encode(plain).decode()}
-            else:
-                self.send_response(404)
-                self.end_headers()
-                return
-            raw = json.dumps(resp).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+    # Reject non-canonical, wrong-length, URL-safe, or whitespace master keys.
+    for bad in [
+        "",
+        "not-base64",
+        base64.b64encode(b"short").decode("ascii"),
+        base64.b64encode(os.urandom(33)).decode("ascii"),
+        " " + master_b64,
+        master_b64 + "\n",
+        master_b64.replace("+", "-").replace("/", "_") if ("+" in master_b64 or "/" in master_b64) else "A" * 42 + "-=",
+        master_b64[:-1],
+    ]:
+        with pytest.raises(KeyUnavailableError) as exc_info:
+            keystore.MasterKeyBackend(bad)
+        if bad.strip():
+            assert bad.strip() not in str(exc_info.value)
 
-    try:
-        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    except PermissionError:
-        pytest.skip("Loopback socket binding blocked by sandbox.")
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        endpoint = f"http://127.0.0.1:{port}"
-        lib = "5" * 32
+    # Reject removed cloud providers with actionable guidance.
+    for old_name in ("aws-kms", "gcp-kms"):
+        monkeypatch.setenv("DOCKY_KEY_PROVIDER", old_name)
+        with pytest.raises(KeyUnavailableError, match="master-key"):
+            keystore.get_provider(hosted_mode=True)
 
-        aws_provider = keystore.KMSProvider(
-            keystore.AWSKMSBackend(
-                key_id="arn:aws:kms:us-east-1:111122223333:key/test",
-                region="us-east-1",
-                access_key="AKIAFICTIONALTEST",
-                secret_key="fictional-secret-key-for-unit-test",
-                session_token="fictional-session-token",
-                endpoint=endpoint,
-            )
-        )
-        kek_a, wrapped_a = aws_provider.create_kek(lib, "v1")
-        aws_provider.clear_cache()
-        assert aws_provider.get_kek(lib, "v1", wrapped_kek=wrapped_a) == kek_a
+    # Configure real master-key provider via env vars (no test provider injected).
+    monkeypatch.setenv("DOCKY_KEY_PROVIDER", "master-key")
+    monkeypatch.setenv("DOCKY_MASTER_KEY", master_b64)
+    provider = keystore.get_provider(hosted_mode=True)
+    assert isinstance(provider, keystore.KMSProvider)
+    assert provider.name == "master-key"
+    assert isinstance(provider.backend, keystore.MasterKeyBackend)
 
-        gcp_provider = keystore.KMSProvider(
-            keystore.GCPKMSBackend(
-                key_name="projects/demo/locations/global/keyRings/r/cryptoKeys/k",
-                access_token="test-token",
-                endpoint=endpoint,
-            )
-        )
-        kek_g, wrapped_g = gcp_provider.create_kek(lib, "v1")
-        gcp_provider.clear_cache()
-        assert gcp_provider.get_kek(lib, "v1", wrapped_kek=wrapped_g) == kek_g
-        assert len(requests_seen) == 4
-    finally:
-        server.shutdown()
-        server.server_close()
+    lib_a = "5" * 32
+    lib_b = "6" * 32
+    kek1, wrapped1 = provider.create_kek(lib_a, "v1")
+    assert wrapped1 is not None and wrapped1.startswith(b"DKM1") and len(wrapped1) == 64
+    assert provider.backend_calls == 1
+
+    # Repeated wraps of same KEK use fresh random nonces.
+    wrapped1_again = provider.import_kek(lib_a, "v1", kek1)
+    assert wrapped1_again != wrapped1
+
+    # Warm cache hit avoids repeated unwraps for identical wrapped blob.
+    calls_before = provider.backend_calls
+    for _ in range(25):
+        assert provider.get_kek(lib_a, "v1", wrapped_kek=wrapped1_again) == kek1
+    assert provider.backend_calls == calls_before
+
+    # Swapping/tampering wrapped_kek in DB MUST defeat warm cache and fail closed!
+    tampered = bytearray(wrapped1_again)
+    tampered[-1] ^= 0x01
+    with pytest.raises(KeyMismatchError):
+        provider.get_kek(lib_a, "v1", wrapped_kek=bytes(tampered))
+
+    # Swapping wrapped blob from another library or key_id fails context AAD check!
+    with pytest.raises(KeyMismatchError):
+        provider.get_kek(lib_b, "v1", wrapped_kek=wrapped1)
+    with pytest.raises(KeyMismatchError):
+        provider.get_kek(lib_a, "v2", wrapped_kek=wrapped1)
+
+    # Legacy/unrecognized wrapped blob version rejected (never reinterpreted).
+    with pytest.raises(KeyMismatchError):
+        provider.get_kek(lib_a, "v1", wrapped_kek=b"OLD1" + os.urandom(60))
+
+    # Changing DOCKY_MASTER_KEY in a warm process immediately invalidates cached provider & fails closed!
+    monkeypatch.setenv("DOCKY_MASTER_KEY", other_master_b64)
+    warm_changed = keystore.get_provider(hosted_mode=True)
+    assert warm_changed is not provider
+    with pytest.raises(KeyMismatchError):
+        warm_changed.get_kek(lib_a, "v1", wrapped_kek=wrapped1)
+
+    # Removing DOCKY_MASTER_KEY in a warm process fails closed immediately!
+    monkeypatch.delenv("DOCKY_MASTER_KEY")
+    with pytest.raises(KeyUnavailableError):
+        keystore.get_provider(hosted_mode=True)
+
+
+def test_subprocesses_do_not_inherit_master_key_or_database_url(tmp_path, monkeypatch):
+    """Audit worker and helper subprocesses: DOCKY_MASTER_KEY and DATABASE_URL must never leak."""
+    from studio import api
+
+    monkeypatch.setenv("DOCKY_MASTER_KEY", "SYNTHETIC_MASTER_KEY_SECRET_LEAK_CHECK_000=")
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:SYNTHETIC_DB_SECRET@127.0.0.1/db")
+    monkeypatch.setenv("DOCKY_ADMIN_PASSWORD", "SYNTHETIC_ADMIN_SECRET_PASSWORD")
+
+    # Audit ExternalCommandProvider subprocess env
+    env_dump = tmp_path / "cmd_env.json"
+    cmd = tmp_path / "probe_cmd.py"
+    cmd.write_text(
+        f"""#!{os.sys.executable}
+import base64, json, os, sys
+from pathlib import Path
+Path({str(env_dump)!r}).write_text(json.dumps(sorted(os.environ)))
+req = json.loads(sys.stdin.read())
+print(json.dumps({{"ok": True, "key_b64": base64.b64encode(b"x" * 32).decode()}}))
+"""
+    )
+    cmd.chmod(0o700)
+    ep = keystore.ExternalCommandProvider(str(cmd))
+    ep.get_kek("7" * 32, "v1")
+    cmd_env = json.loads(env_dump.read_text())
+    for secret_var in ("DOCKY_MASTER_KEY", "DATABASE_URL", "DOCKY_ADMIN_PASSWORD"):
+        assert secret_var not in cmd_env
+
+    # Audit api.worker() allowlist via subprocess inspection
+    import inspect
+
+    worker_src = inspect.getsource(api.worker)
+    for secret_var in ("DOCKY_MASTER_KEY", "DATABASE_URL", "DOCKY_ADMIN_PASSWORD"):
+        assert secret_var not in worker_src
+    # Real worker call still succeeds cleanly without those env vars.
+    info = api.worker("inspect", (api.ROOT / "fixtures/fruits.pdf").read_bytes())
+    assert len(info["fields"]) == 4
 
 
 def test_crypto_error_status_codes_and_generic_messages():
