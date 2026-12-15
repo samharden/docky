@@ -8,6 +8,18 @@ Docky provides application-level envelope encryption at rest for both local SQLi
 
 ---
 
+## First-run recovery checklist
+
+Before relying on any encrypted library:
+
+1. **Export a protected offline recovery package** (`export-recovery`) immediately after initializing or migrating the library.
+2. **Retain a separate encrypted database backup** (`backup` for SQLite, or provider snapshot/`pg_dump` for Postgres).
+3. **Store the recovery passphrase separately** from both the recovery package file and the database backup (for example, recovery file on encrypted offline media, passphrase in a separate password manager or physical safe).
+4. **Refresh the recovery package after every key rotation** so all retained and active key versions stay covered.
+5. **Never enter or prompt for recovery material in a public form or browser UI.** Recovery operations are offline maintenance CLI commands only.
+
+---
+
 ## 1. Data coverage matrix and residual metadata
 
 ### Protected fields (authenticated envelope encryption)
@@ -42,7 +54,7 @@ SQL `NULL`, empty text `""`, JSON `"null"`, and empty bytes `b""` are distinguis
 | Ciphertext sizes | All encrypted columns | AES-GCM does not pad plaintext lengths; approximate PDF and JSON sizes remain observable. |
 | Equality index (`interviews.name_hmac`) | `interviews.name_hmac` | Domain-separated HMAC-SHA256 over `(library_id, document_id, NFC+casefold(name))` keyed by the library's independent 256-bit `hmac_key`. Enforces duplicate-name uniqueness under concurrency. Reveals only whether two interviews on the **same document** share the same normalized name; cannot be correlated across documents or libraries and cannot be offline-guessed without `hmac_key`. |
 | Authentication & verifiers | `owner_account` (`username`, Argon2id `password_hash`), `owner_sessions` (SHA-256/HMAC `digest`, timestamps), `owner_failures` (`attempted`), `invitations.digest` (SHA-256 hex) | `owner_account.username` is retained as account metadata. Raw passwords, session tokens, and invitation tokens are never stored. |
-| Encryption metadata | `library_meta` (`library_id`, `encryption_version`, `active_key_id`), `library_keys` (`key_id`, KMS-wrapped KEK), local `library.json` (`0600`) | Non-secret library binding and KMS-wrapped KEKs. Out-of-DB trust config (`library.json` or env vars) pins allowed providers and key IDs; database rows can never specify arbitrary key paths or URLs. |
+| Encryption metadata | `library_meta` (`library_id`, `encryption_version`, `active_key_id`), `library_keys` (`key_id`, master-key-wrapped KEK), local `library.json` (`0600`) | Non-secret library binding and versioned `DKM1` wrapped KEK blobs. Out-of-DB trust config (`library.json` or env vars) pins allowed providers and key IDs; database rows can never specify arbitrary key paths or URLs. |
 
 ### Local Jev key & exported files
 
@@ -54,7 +66,7 @@ SQL `NULL`, empty text `""`, JSON `"null"`, and empty bytes `b""` are distinguis
 ## 2. Key hierarchy and providers
 
 ```
-Managed KMS / macOS Keychain / External Secret Provider (outside database)
+macOS Keychain / External Secret Provider / Hosted DOCKY_MASTER_KEY (outside database)
   └── Library Wrapping Key (KEK, 256-bit random per library_id + key_id)
         ├── Wraps per-field Data Encryption Keys (DEKs, fresh 256-bit random + 96-bit nonce per write)
         │     └── AES-256-GCM(DEK, nonce, plaintext, canonical_AAD)
@@ -84,21 +96,34 @@ export DOCKY_KEY_COMMAND=/absolute/path/to/your-secret-provider
 
 The executable reads a single JSON object from stdin (`{"op": "get"|"put"|"delete", "library_id": "...", "key_id": "...", "key_b64": "..."}`) and writes a JSON response to stdout (`{"key_b64": "..."}` or `{"ok": true}`). Secrets are never passed in argv or environment variables.
 
-### Hosted Vercel + PostgreSQL
+### Hosted Vercel + PostgreSQL (`DOCKY_KEY_PROVIDER=master-key`)
 
-Configure a managed KMS provider strictly through server environment variables (never in client `VITE_*` variables or the database):
+- Set `DOCKY_KEY_PROVIDER=master-key` and configure `DOCKY_MASTER_KEY` as a **production-only [Vercel Sensitive Environment Variable](https://vercel.com/docs/environment-variables/sensitive-environment-variables)**.
+- Generate `DOCKY_MASTER_KEY` once offline or in a trusted password manager (exact 32 cryptographically random bytes in canonical standard Base64, 44 characters ending in `=`):
+  ```sh
+  openssl rand -base64 32
+  ```
+- Save a copy of `DOCKY_MASTER_KEY` separately from the database. Give preview deployments independent disposable secrets and databases. Never derive it from `DOCKY_ADMIN_PASSWORD` or auto-generate it at startup.
+- `MasterKeyBackend` wraps each random, versioned library KEK in `library_keys(key_id, wrapped_kek)` using PyCA `AESGCM` with a fresh 12-byte random nonce, a `DKM1` version header (exact 64 bytes), and canonical length-prefixed AAD over `("docky.mk.v1", "docky", library_id, key_id)`.
+- Unwrapped KEKs are cached in server memory with bounded LRU/TTL (`DOCKY_KEK_CACHE_TTL`, default 300 s, max 900 s) and bound to the SHA-256 digest of both `DOCKY_MASTER_KEY` and `wrapped_kek`, so missing, malformed, changed, or tampered secrets fail closed immediately even in warm processes.
+- `DOCKY_KEY_PROVIDER=command` remains available as an alternative, and the `KMSBackend`/`KMSProvider` interface is preserved so another backend can be added later without changing field envelopes.
+- **Tradeoff:** See [SECURITY.md](../SECURITY.md). A database dump or backup alone lacks `DOCKY_MASTER_KEY`, whereas a compromised running deployment with access to environment secrets can decrypt data.
 
-- **AWS KMS** (`DOCKY_KEY_PROVIDER=aws-kms`): Set `DOCKY_KMS_KEY_ID`, `DOCKY_KMS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN` for STS/OIDC short-lived credentials), plus `DOCKY_LIBRARY_ID` and `DOCKY_ALLOWED_KEY_IDS`.
-- **GCP Cloud KMS** (`DOCKY_KEY_PROVIDER=gcp-kms`): Set `DOCKY_KMS_KEY_NAME`, `DOCKY_GCP_ACCESS_TOKEN`, plus `DOCKY_LIBRARY_ID` and `DOCKY_ALLOWED_KEY_IDS`.
-- KMS-wrapped KEK blobs are stored in `library_keys(key_id, wrapped_kek)`. Each KEK is unwrapped into server memory with a bounded LRU+TTL cache (`DOCKY_KEK_CACHE_TTL`, default 300s, max 900s), so **zero cloud KMS calls occur per PDF field**.
+#### Migrating from an earlier cloud-KMS release
 
-> **Unverified live cloud provider notice:** Live AWS KMS and GCP Cloud KMS calls require real cloud credentials and were **not** executed during this assignment. Both wire protocols (AWS SigV4 `GenerateDataKey`/`Encrypt`/`Decrypt` and GCP Cloud KMS REST `:encrypt`/`:decrypt` with context AAD) and the `KMSProvider` caching contract were verified offline against a loopback test KMS stub. Perform an explicit verification in a staging cloud account with narrowly scoped IAM/KMS permissions before any real deployment.
+`aws-kms` and `gcp-kms` providers have been removed and are rejected with actionable guidance. Docky never reinterprets old cloud-KMS wrapped blobs. If an operator previously provisioned a library under a prior compatible cloud-KMS release:
+
+1. Using that prior compatible release, export a passphrase-protected recovery package (`export-recovery`) and create a clean encrypted backup copy of the database. Keep the original database intact.
+2. Rehearse restoration into the isolated backup copy on this release using `DOCKY_KEY_PROVIDER=master-key`, a fresh `DOCKY_MASTER_KEY`, and `import-recovery` (which verifies every row with the staged recovery keys and atomically re-wraps `library_keys` into `DKM1` blobs).
+3. Verify byte-for-byte PDF and submission parity with cold caches (`verify-backup`) before operator cutover.
 
 ---
 
 ## 3. Maintenance CLI commands (using dummy identifiers)
 
 Never migrate a database at app startup or inside a web request. Always stop/quiesce all writers first, test on synthetic data, and verify before cutover.
+
+> **PostgreSQL credential safety:** The CLI never accepts raw PostgreSQL connection URIs as command-line arguments. Pass either `--postgres-env <ENV_VAR_NAME>` (or `--source-postgres-env` / `--dest-postgres-env`) or a mode-`0600` file via `--postgres-file <PATH>` (`--source-postgres-file` / `--dest-postgres-file`).
 
 ### Initialize a brand-new empty library
 
@@ -108,10 +133,9 @@ Never migrate a database at app startup or inside a web request. Always stop/qui
 
 # Hosted Postgres (run once against a brand-new empty database, then copy library_id to Vercel env)
 DATABASE_URL="postgresql://user:pass@host/docky_db" \
-DOCKY_KEY_PROVIDER=aws-kms \
-DOCKY_KMS_KEY_ID="arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000" \
-DOCKY_KMS_REGION=us-east-1 \
-.venv/bin/python -m studio.encrypt_cli init --postgres "$DATABASE_URL"
+DOCKY_KEY_PROVIDER=master-key \
+DOCKY_MASTER_KEY="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
+.venv/bin/python -m studio.encrypt_cli init --postgres-env DATABASE_URL
 ```
 
 Expected output (non-secret metadata only):
@@ -119,9 +143,9 @@ Expected output (non-secret metadata only):
 {
   "active_key_id": "v1",
   "allowed_key_ids": ["v1"],
-  "backend": "sqlite",
+  "backend": "postgres",
   "library_id": "0123456789abcdef0123456789abcdef",
-  "provider": "macos-keychain",
+  "provider": "master-key",
   "status": "initialized"
 }
 ```
@@ -129,49 +153,60 @@ Expected output (non-secret metadata only):
 ### Dry-run inspection (strictly read-only)
 
 ```sh
+# SQLite
 .venv/bin/python -m studio.encrypt_cli dry-run \
   --source-sqlite /path/to/old/studio.sqlite \
   --dest-home /path/to/new-encrypted-home
+
+# Postgres (connection string held in OLD_DATABASE_URL env var)
+.venv/bin/python -m studio.encrypt_cli dry-run \
+  --source-postgres-env OLD_DATABASE_URL
 ```
 
-- Uses SQLite read-only URI mode (`?mode=ro`) or Postgres `READ ONLY` transaction. Never alters the source.
+- Uses SQLite read-only URI mode (`?mode=ro`) or Postgres `REPEATABLE READ READ ONLY` transaction. Never alters the source.
 - Rejects partial/ambiguous encryption states and detects `interviews` Unicode/case normalization collisions (reporting only opaque IDs, exit code `2`). Resolve any collisions before migrating.
 
-### Migrate to a fresh encrypted destination (with checkpoint & resume)
+### Migrate to a fresh encrypted destination (with content-sensitive checkpoint & resume)
 
-1. Quiesce all writers (stop `./start`, disable hosted traffic or place deployment in maintenance mode, ensure no recipient portal or background tunnel is running).
+1. Quiesce all writers (stop `./start`, disable hosted traffic or place deployment in maintenance mode, ensure no recipient portal or background tunnel is running) and **keep writers paused through verification**.
 2. Run migration into a **brand-new** destination (never in place):
 
 ```sh
+# SQLite
 .venv/bin/python -m studio.encrypt_cli migrate \
   --source-sqlite /path/to/old/studio.sqlite \
   --dest-home /path/to/new-encrypted-home \
   --manifest /path/to/new-encrypted-home/migration-manifest.json
-```
 
-For Postgres:
-```sh
+# Postgres (connections held in OLD_DATABASE_URL and NEW_DATABASE_URL)
 .venv/bin/python -m studio.encrypt_cli migrate \
-  --source-postgres "$OLD_DATABASE_URL" \
-  --dest-postgres "$NEW_DATABASE_URL" \
+  --source-postgres-env OLD_DATABASE_URL \
+  --dest-postgres-env NEW_DATABASE_URL \
   --manifest /tmp/pg-migration-manifest.json
 ```
 
-If interrupted, resume safely after validating the unchanged source snapshot, destination identity, and key check:
+If interrupted, resume safely with `--resume`. Before skipping any completed table or writing to the destination, `migrate --resume` recomputes a full content-sensitive SHA-256 fingerprint over every source table, row, column, null, text, and binary PDF inside a consistent read-only snapshot; any edit, same-count row replacement, or changed PDF refuses `--resume` without modifying the destination.
+
 ```sh
 .venv/bin/python -m studio.encrypt_cli migrate \
-  --source-sqlite /path/to/old/studio.sqlite \
-  --dest-home /path/to/new-encrypted-home \
-  --manifest /path/to/new-encrypted-home/migration-manifest.json \
+  --source-postgres-env OLD_DATABASE_URL \
+  --dest-postgres-env NEW_DATABASE_URL \
+  --manifest /tmp/pg-migration-manifest.json \
   --resume
 ```
 
 ### Verify every protected field against the source snapshot
 
 ```sh
+# SQLite
 .venv/bin/python -m studio.encrypt_cli verify \
   --source-sqlite /path/to/old/studio.sqlite \
   --dest-home /path/to/new-encrypted-home
+
+# Postgres
+.venv/bin/python -m studio.encrypt_cli verify \
+  --source-postgres-env OLD_DATABASE_URL \
+  --dest-postgres-env NEW_DATABASE_URL
 ```
 
 Decrypts every protected value in every table in-process and checks exact byte-for-byte PDF equality, parsed JSON equality, text equality, row counts, foreign keys, derived counts, and `name_hmac` tags. Prints only counts and status (`"status": "verified"`).
@@ -180,7 +215,7 @@ Decrypts every protected value in every table in-process and checks exact byte-f
 
 ## 4. Protected backup and disaster recovery
 
-> **Irrecoverability warning:** If all copies of a library's wrapping key(s) are lost (for example, a lost Mac with no exported recovery package, or a deleted KMS key), the encrypted database and all encrypted backups are **permanently irrecoverable**. There is no backdoor, master password, or owner-password derivation.
+> **Irrecoverability warning:** If all copies of a library's wrapping key(s) are lost (for example, a lost Mac with no exported recovery package, or a lost `DOCKY_MASTER_KEY` with no recovery package), the encrypted database and all encrypted backups are **permanently irrecoverable**. There is no backdoor, master password, or owner-password derivation, and resetting the owner password cannot recover lost keys.
 
 ### Create a consistent encrypted backup (SQLite)
 
@@ -195,78 +230,122 @@ For Postgres, use your provider's point-in-time snapshot or `pg_dump` (all prote
 ### Export a passphrase-protected offline recovery package
 
 ```sh
+# Local SQLite
 .venv/bin/python -m studio.encrypt_cli export-recovery \
   --home /path/to/docky-home \
   --output /path/to/secure-media/docky-01234567.recovery.json
+
+# Hosted Postgres
+.venv/bin/python -m studio.encrypt_cli export-recovery \
+  --postgres-env DATABASE_URL \
+  --output /path/to/secure-media/docky-01234567.recovery.json
 ```
 
+- Uses atomic, owner-only (`0600`), exclusive file creation and **refuses to overwrite any existing file or symlink** (including prior packages, `studio.sqlite`, or `library.json`).
 - Prompts interactively for a dedicated recovery passphrase (minimum 20 characters; never pass via CLI arguments and never reuse the owner login password).
 - Seals all `allowed_key_ids` KEKs with Argon2id (64 MiB, 3 iterations) + AES-256-GCM. The JSON file contains **no unprotected keys**.
-- Store the recovery file and the recovery passphrase in **separate** secure locations (for example, encrypted offline USB + password manager / physical safe). Re-export after every key rotation so new key versions are covered.
 
-### Restore into a clean environment
+### Restore into a clean backup copy
 
-1. Copy the encrypted backup database into the new `DOCKY_HOME/studio.sqlite` (or restore the Postgres dump into a clean database).
-2. Import the recovery keys into the new machine's Keychain / external secret store / KMS:
-   ```sh
-   .venv/bin/python -m studio.encrypt_cli import-recovery \
-     --package /path/to/secure-media/docky-01234567.recovery.json \
-     --home /path/to/restored-home
-   ```
-3. Verify every encrypted value in the restored backup before opening the studio:
-   ```sh
-   .venv/bin/python -m studio.encrypt_cli verify-backup \
-     --home /path/to/restored-home \
-     --backup /path/to/restored-home/studio.sqlite
-   ```
+`import-recovery` requires **exactly one existing target database** (a clean copy of the encrypted backup). Before mutating any key store, trust file, cache, or database row, it authenticates the package, checks that `library_id` matches both target metadata and any existing trust binding, verifies that all required active and backup key versions are covered, rejects conflicting keys/trust, and decrypts every protected row in the target backup using staged in-memory keys. Only after staged verification passes does it publish local trust last (or commit Postgres `library_keys` in one atomic transaction) and re-verify with cold caches.
+
+```sh
+# 1. Copy the encrypted backup into a clean directory (SQLite) or restore dump into a clean DB (Postgres)
+mkdir -m 0700 /path/to/restored-home
+cp /path/to/backups/studio-2026-12-14.sqlite /path/to/restored-home/studio.sqlite
+
+# 2. Import recovery keys into the target store (verifies every row with cold caches)
+.venv/bin/python -m studio.encrypt_cli import-recovery \
+  --package /path/to/secure-media/docky-01234567.recovery.json \
+  --home /path/to/restored-home
+
+# Or for hosted Postgres (into a clean restored database held in RESTORE_DATABASE_URL):
+.venv/bin/python -m studio.encrypt_cli import-recovery \
+  --package /path/to/secure-media/docky-01234567.recovery.json \
+  --postgres-env RESTORE_DATABASE_URL
+
+# 3. Optional standalone check:
+.venv/bin/python -m studio.encrypt_cli verify-backup \
+  --home /path/to/restored-home \
+  --backup /path/to/restored-home/studio.sqlite
+```
 
 ---
 
-## 5. Key rotation and compromise re-encryption
+## 5. Key rotation, compromise re-encryption, and master-secret replacement
 
-### Routine wrapping-key rotation (`--mode rewrap`)
+Distinguish two separate operations:
+1. **Library wrapping-key rotation (`rotate --mode rewrap` or `--mode rekey`):** Rotates versioned library KEKs (`v1 -> v2`) inside `library_keys` / Keychain while keeping the same `DOCKY_MASTER_KEY`.
+2. **Hosted master-secret replacement:** Replaces `DOCKY_MASTER_KEY` itself using an exported recovery package and a clean backup copy. **Changing `DOCKY_MASTER_KEY` alone without re-wrapping `library_keys` will lock out the existing database.**
 
-Generates a new wrapping key (e.g., `v2`), adds it to `allowed_key_ids`, verifies and rewraps every DEK across all tables without re-encrypting large PDF payloads, and updates `active_key_id = v2`. Mixed-version reads (`v1` + `v2`) remain valid even if interrupted.
+### Routine library wrapping-key rotation (`--mode rewrap`)
+
+1. **Hosted deployments:** Preapprove the new, unused key ID alongside the active key ID in `DOCKY_ALLOWED_KEY_IDS` (e.g., `DOCKY_ALLOWED_KEY_IDS=v1,v2`) before starting rotation. Keep both IDs approved throughout rotation and resume.
+2. Run rotation (supports `--resume` across interruptions and cold restarts; records true `previous_key_id` in the manifest):
 
 ```sh
-# 1. For hosted deployments, first add v2 to DOCKY_ALLOWED_KEY_IDS=v1,v2
-# 2. Run rotation (supports --resume if interrupted):
+# Local SQLite
 .venv/bin/python -m studio.encrypt_cli rotate \
   --home /path/to/docky-home \
   --new-key-id v2 \
   --mode rewrap \
   --manifest /path/to/docky-home/rotation-v2.manifest.json
 
-# 3. Verify all envelopes and export an updated recovery package:
-.venv/bin/python -m studio.encrypt_cli verify-backup --home /path/to/docky-home
-.venv/bin/python -m studio.encrypt_cli export-recovery \
-  --home /path/to/docky-home \
-  --output /path/to/secure-media/docky-v2.recovery.json
+# Hosted Postgres (with DOCKY_ALLOWED_KEY_IDS=v1,v2 already set)
+.venv/bin/python -m studio.encrypt_cli rotate \
+  --postgres-env DATABASE_URL \
+  --new-key-id v2 \
+  --mode rewrap \
+  --manifest /tmp/pg-rotation-v2.manifest.json
 ```
 
-**Retain prior wrapping keys (`v1`)** in the key store and recovery package until all pre-rotation backups have been restored or lawfully retired.
+3. If interrupted mid-way, mixed-version reads (`v1` + `v2`) remain valid. Keep `DOCKY_ALLOWED_KEY_IDS=v1,v2` and re-run the exact command with `--resume`.
+4. Verify all envelopes (`verify-backup`) and **export a fresh recovery package** to a new file path (covering both `v1` and `v2`).
+5. **Retain prior wrapping keys (`v1`)** in the key store, `DOCKY_ALLOWED_KEY_IDS`, and recovery package until all pre-rotation backups have been restored or lawfully retired.
 
 ### Compromise re-encryption (`--mode rekey`)
 
-If a DEK, KEK, or `hmac_key` may have been exposed, issue fresh wrapping keys, fresh 256-bit DEKs, fresh 96-bit nonces for every encrypted value, **and** a fresh independent 256-bit `hmac_key` (recomputing all `interviews.name_hmac` values):
+If a DEK, KEK, or `hmac_key` may have been exposed, issue fresh wrapping keys, fresh 256-bit DEKs, fresh 96-bit nonces for every encrypted value, **and** a fresh independent 256-bit `hmac_key` (recomputing all `interviews.name_hmac` values atomically with `library_meta` as the first checkpointed step):
 
 ```sh
+# Hosted Postgres (preapprove v3 in DOCKY_ALLOWED_KEY_IDS=v1,v2,v3 first)
 .venv/bin/python -m studio.encrypt_cli rotate \
-  --home /path/to/docky-home \
+  --postgres-env DATABASE_URL \
   --new-key-id v3 \
   --mode rekey \
-  --manifest /path/to/docky-home/rekey-v3.manifest.json
+  --manifest /tmp/pg-rekey-v3.manifest.json
 ```
 
+If interrupted after the atomic `interviews` + `library_meta` checkpoint, mixed-version reads and cold restarts continue working while `v2` and `v3` remain approved; resume with `--resume` to finish re-encrypting the remaining tables.
+
 > Key rotation and re-encryption protect future storage and database copies; they **cannot** recall or invalidate database dumps, backups, or downloaded PDFs that were already copied while compromised keys were valid.
+
+### Replacing the hosted master secret (`DOCKY_MASTER_KEY`)
+
+1. Quiesce writes to the hosted deployment.
+2. With the **current** `DOCKY_MASTER_KEY`, export a recovery package (`export-recovery --postgres-env DATABASE_URL --output /path/to/recovery.json`) and verify the current database (`verify-backup --postgres-env DATABASE_URL`).
+3. Create a **clean backup copy** of the encrypted PostgreSQL database (keep the original database intact until cutover succeeds).
+4. Generate a new 32-byte canonical Base64 secret (`openssl rand -base64 32`) and set `DOCKY_MASTER_KEY` to the new secret in an isolated maintenance shell.
+5. Run `import-recovery` against the clean backup copy (held in `NEW_DATABASE_URL`):
+   ```sh
+   DOCKY_KEY_PROVIDER=master-key \
+   DOCKY_MASTER_KEY="<NEW_32_BYTE_STD_BASE64>" \
+   DOCKY_LIBRARY_ID="<LIBRARY_ID>" \
+   DOCKY_ALLOWED_KEY_IDS="v1,v2" \
+   .venv/bin/python -m studio.encrypt_cli import-recovery \
+     --package /path/to/recovery.json \
+     --postgres-env NEW_DATABASE_URL
+   ```
+   This authenticates the recovery package, decrypts and verifies every row of the backup copy in isolation, atomically re-wraps all `library_keys` rows under the new `DOCKY_MASTER_KEY`, and re-verifies with cold caches.
+6. Update Vercel production environment variables (`DOCKY_MASTER_KEY` and `DATABASE_URL` pointing to the verified database copy), redeploy, verify `/api/health` and PDF downloads, and archive/retire the old copy per policy.
 
 ---
 
 ## 6. Operator-controlled cutover, rollback, and legacy disposal
 
-1. **Pre-cutover:** Quiesce writers -> run `dry-run` -> run `migrate` -> run `verify` -> export and test a recovery package (`import-recovery` + `verify-backup` in a clean temp directory).
-2. **Cutover:** Point `DOCKY_HOME` (or Vercel `DATABASE_URL` + `DOCKY_LIBRARY_ID` + `DOCKY_ALLOWED_KEY_IDS` + KMS env vars) at the verified encrypted destination. Confirm `/api/health` shows `"encryption": {"enabled": true}` and verify sample reads/downloads before reopening external invitations.
-3. **Rollback before reopening writes:** Simply repoint back to the untouched original plaintext database (migration never modifies the source).
+1. **Pre-cutover:** Quiesce writers -> run `dry-run` -> run `migrate` -> run `verify` -> export and test a recovery package (`import-recovery` + `verify-backup` on a clean backup copy).
+2. **Cutover:** Point `DOCKY_HOME` (or Vercel `DATABASE_URL` + `DOCKY_KEY_PROVIDER=master-key` + `DOCKY_MASTER_KEY` + `DOCKY_LIBRARY_ID` + `DOCKY_ALLOWED_KEY_IDS`) at the verified encrypted destination. Confirm `/api/health` shows `"encryption": {"enabled": true}` and verify sample reads/downloads before reopening external invitations.
+3. **Rollback before reopening writes:** Simply repoint back to the untouched original database (migration never modifies the source).
 4. **Rollback after new writes have occurred:** Quiesce writers again. Do **not** blindly discard the encrypted database — export any newly created templates, download any newly received/corrected submission PDFs, and record new submissions/approvals before switching back so no post-cutover submissions are silently lost.
 5. **Legacy plaintext disposal (manual, never automatic):** After the rollback window closes and encrypted backups + recovery have been verified, inventory and dispose of legacy plaintext artifacts according to your firm's retention policy:
    - Original plaintext `studio.sqlite`, `-wal`, and `-shm` files
