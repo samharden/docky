@@ -60,13 +60,13 @@ class Submission(Strict):
     submitter: str | None = Field(
         default=None, min_length=1, max_length=100, pattern=r"^[^\x00-\x1f\x7f]+$"
     )
-    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=500)
+    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=600)
     page: int = Field(default=1, ge=1, le=40)
 
 
 class Decision(Strict):
     version: int
-    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=500)
+    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=600)
 
 
 def check_draft(link, body):

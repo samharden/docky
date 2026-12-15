@@ -358,12 +358,19 @@ def placed_spec(info, items, previous=None, original_labels=None):
             ):
                 option.prompt = renamed[option.id]
         retained.extend(options)
+    # Interview-only screens have no placement. Preserve their position and
+    # any parent screens when fields move, but drop unused screens.
     active = {q.id for q in retained}
-    for old in prior.questions:
-        if old.id not in active and any(q.when == old.id for q in retained):
+    for child in retained:
+        parent = child.when
+        while parent and parent not in active:
+            old = questions[parent]
             if any(b.question == old.id for b in prior.bindings.values()):
                 raise ValueError(
                     f"Keep a checkbox for “{old.prompt}” or remove its show-if rules in Map fields first."
                 )
-            retained.append(old)
+            variants[old.id] = {old.type: old}
+            active.add(old.id)
+            parent = old.when
+    retained = [q for old in prior.questions for q in variants.get(old.id, {}).values()]
     return Spec(questions=retained + additions, bindings=bindings, role=prior.role)

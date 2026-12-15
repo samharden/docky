@@ -896,7 +896,7 @@ def project(pid: str, revision: int | None = None):
 class Example(Strict):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     name: str = Field(min_length=1, max_length=60)
-    answers: dict[str, str | bool] = Field(max_length=500)
+    answers: dict[str, str | bool] = Field(max_length=600)
     expected: dict[str, str | bool] = Field(max_length=500)
 
 
@@ -907,7 +907,7 @@ class Change(Strict):
     examples: list[Example] = Field(default_factory=list, max_length=2)
     spec: Spec | None = None
     reviewer: str = Field(default="", max_length=100)
-    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=500)
+    answers: dict[str, str | bool] = Field(default_factory=dict, max_length=600)
 
 
 def current(con, pid, revision, **kwargs):
@@ -1211,7 +1211,7 @@ def record_lookup(document, result):
 
 class Preview(PageRequest):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
-    answers: dict[str, str | bool] = Field(max_length=500)
+    answers: dict[str, str | bool] = Field(max_length=600)
 
 
 @app.post(base + "/preview")
@@ -1417,7 +1417,7 @@ def organize(pid: str, body: Organize):
             include_names=False,
         )
     spec = Spec.model_validate_json(row["spec"])
-    payload = jev.organization(spec, json.loads(row["info"]), body.offset)
+    payload, rules = jev.organization(spec, json.loads(row["info"]), body.offset)
     if not payload["questions"]:
         raise HTTPException(422, "No questions to organize.")
     following = body.offset + jev.BATCH
@@ -1433,15 +1433,16 @@ def organize(pid: str, body: Organize):
         if value == "keep":
             continue
         target, kind = key.rsplit("_", 1)
-        rows.append(
-            {
-                "id": target,
-                "kind": kind,
-                "value": jev.SECTIONS.get(value, value),
-                "label": payload["questions"][key]["criteria"][value],
-                "confidence": confidence,
-            }
-        )
+        label = payload["questions"][key]["criteria"][value]
+        if kind == "branch":
+            action = rules[target, value]
+            if action["kind"] == "screen":
+                label = jev.SCREENS[action["value"]][1]
+        else:
+            if kind == "section" and payload["state"][target]["group"] == label:
+                continue
+            action = {"kind": kind, "value": label if kind == "section" else value}
+        rows.append({"id": target, "label": label, "confidence": confidence, **action})
     return record_lookup(row["document"], {"tokens": tokens, "rows": rows})
 
 

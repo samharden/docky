@@ -1982,3 +1982,81 @@ button.destructive:hover {
 .owner-gate:has(input[name="code"]) input {
   padding-block: 9px;
 }
+
+/* Author review of whole-interview suggestions */
+.org-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  background: var(--lilac);
+  padding: 16px;
+  border-radius: 12px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.org-summary strong {
+  display: block;
+  color: var(--ink);
+  font-size: 24px;
+  font-variant-numeric: tabular-nums;
+}
+.org-summary div:last-child strong { color: var(--brand); }
+.organize h3 { margin: 22px 0 0; font-size: 18px; }
+.org-preview { margin-top: 15px; }
+.org-preview summary { cursor: pointer; font-weight: 600; color: var(--brand); }
+.org-preview .row, .org-status { margin-top: 14px; }
+.org-preview pre { overflow-wrap: anywhere; }
+.org-status progress { height: 6px; }
+.org-filters, .org-kind {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.org-filters { margin: 15px 0 8px; }
+.org-filters button {
+  box-shadow: none;
+  border-radius: 24px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+.org-filters button[aria-pressed="true"] {
+  background: var(--ink);
+  color: white;
+  border-color: var(--ink);
+}
+.org-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 15px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.org-card:has(:checked) { border-color: #9b89ec; background: #faf9ff; }
+.org-kind { font-size: 12px; font-weight: 650; color: var(--brand); }
+.org-card > input { width: 100%; margin: 10px 0 4px; }
+.organize .org-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  font-size: 14px;
+  font-weight: 400;
+  margin: 12px 0 0;
+  cursor: pointer;
+}
+.org-option + .org-option { border-top: 1px solid var(--line); padding-top: 12px; }
+.org-option input[type="checkbox"] {
+  margin: 2px 0 0;
+  height: 17px;
+  width: 17px;
+  accent-color: var(--brand);
+}
+.org-option:has(:disabled) { cursor: default; color: var(--muted); }
+.org-option small, .org-action { display: block; margin-top: 3px; }
+.org-action { color: var(--ink); margin-top: 7px; }
+@media (max-width: 540px) {
+  .organize .org-option { grid-template-columns: auto minmax(0, 1fr); gap: 6px; }
+  .org-option > small { grid-column: 2; }
+  .org-summary { font-size: 12px; padding: 12px; }
+}

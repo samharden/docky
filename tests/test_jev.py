@@ -306,3 +306,188 @@ def test_printed_checkbox_and_old_cache(client, monkeypatch):
     assert plan["rows"]["f0"]["confidence"] is None
     assert plan["rows"]["f2"] == old["f2"]
     assert client.get(url).json()["spec"] == spec
+
+
+def test_organization_whole_interview_context_and_constraints():
+    prompts = [
+        "Petitioner's name",
+        "Respondent's name",
+        "Child 1 name",
+        "Child 2 name",
+        "Petitioner signature",
+        "Employment status",
+        "Employed?",
+        "Employer name",
+        "Name of petitioner",
+        "Employer address",
+        "Petitioner first name",
+        "Petitioner printed name",
+        "Petitioner's name",
+        "Employer phone",
+    ]
+    info = {"fields": []}
+    questions, bindings = [], {}
+    for i, prompt in enumerate(prompts):
+        qid, fid = f"q{i}", f"f{i}"
+        kind = {5: "choice", 6: "check"}.get(i, "text")
+        questions.append(
+            {
+                "id": qid,
+                "prompt": prompt,
+                "group": f"{i // 8 + 1} · Example.pdf · Page 1",
+                "type": kind,
+            }
+        )
+        field = {
+            "id": fid,
+            "label": prompt,
+            "page": i // 8 + 1,
+            "type": kind,
+            "near": "UNSHARED NEARBY TEXT",
+        }
+        if i == 5:
+            field["options"] = {"Employed": "PRIVATE_EXPORT", "Retired": "B"}
+        if i == 12:
+            field["rows"] = [[0, 0, 1, 1]]
+        info["fields"].append(field)
+        bindings[fid] = {"question": qid}
+    questions[13].update(when="q6", operator="checked")
+    spec = Spec.model_validate({"questions": questions, "bindings": bindings})
+    spec.check(info)
+    first, _ = jev.organization(spec, info, 0)
+    second, rules = jev.organization(spec, info, 8)
+    assert "q3_duplicate" not in first["questions"]  # Two different children
+    assert "q6_branch" not in first["questions"]  # Existing controller
+    assert "q13_branch" not in second["questions"]  # Existing visibility rule
+    assert "q13_duplicate" not in second["questions"]
+    for key in ("q8_duplicate", "q11_duplicate"):
+        choices = second["questions"][key]["criteria"]
+        assert "q0" in choices
+        assert {"q1", "q4", "q10"}.isdisjoint(choices)
+    assert "q12_duplicate" not in second["questions"]  # Multi-line vs single line
+    assert "UNSHARED NEARBY TEXT" not in json.dumps(second)
+    assert "PRIVATE_EXPORT" not in json.dumps(second)
+    branches = [rule for (qid, _), rule in rules.items() if qid == "q9"]
+    assert any(
+        r["value"] == "q5" and r["match"] == "Employed" and r["operator"] == "equals"
+        for r in branches
+    )
+    assert any(r["value"] == "q6" and r["operator"] == "checked" for r in branches)
+    assert any(r["value"] == "q7" and r["operator"] == "answered" for r in branches)
+
+
+def test_organize_only_offered_rules_and_no_automatic_changes(client, monkeypatch):
+    p = client.post(
+        "/api/projects",
+        files={"file": ("sample.pdf", (api.ROOT / "fixtures/fruits.pdf").read_bytes())},
+    ).json()
+    url = "/api/projects/" + p["id"]
+    spec = p["spec"]
+    for q, prompt in zip(
+        spec["questions"],
+        ["Petitioner name", "Name of petitioner", "Employer name", "Employer address"],
+        strict=True,
+    ):
+        q["prompt"] = prompt
+    saved = client.post(url + "/save", json={"revision": 1, "spec": spec}).json()
+    body = {"revision": 2, "offset": 0}
+    calls = []
+
+    def simulate(_home, payload):
+        calls.append(payload)
+        questions = payload["questions"]
+        replies = {k: {"choice": "keep", "confidence": 0.9} for k in questions}
+        replies["q1_duplicate"]["choice"] = "q0"
+        for key, phrase in [
+            ("q2_branch", "Are you currently employed?"),
+            ("q3_branch", "Employer name"),
+        ]:
+            replies[key]["choice"] = next(
+                k for k, v in questions[key]["criteria"].items() if phrase in v
+            )
+        return {"answers": replies, "usage": {"input_tokens": 321}}
+
+    monkeypatch.setattr(jev, "request", simulate)
+    preview = client.post(url + "/organize", json=body).json()
+    assert not calls
+    result = client.post(url + "/organize", json={**body, "analyze": True}).json()
+    assert calls == [preview["payload"]]
+    assert {(r["kind"], r["id"], r["value"]) for r in result["rows"]} == {
+        ("duplicate", "q1", "q0"),
+        ("screen", "q2", "employment"),
+        ("branch", "q3", "q2"),
+    }
+    assert client.get("/api/jev").json()["tokens"] == 321
+    assert client.get(url).json()["spec"] == saved["spec"]
+    assert (
+        client.post(
+            url + "/organize", json={**body, "revision": 1, "analyze": True}
+        ).status_code
+        == 409
+    )
+    assert len(calls) == 1
+
+    def malformed(home, payload):
+        response = simulate(home, payload)
+        response["answers"]["q1_duplicate"]["choice"] = "q3"
+        return response
+
+    monkeypatch.setattr(jev, "request", malformed)
+    assert (
+        client.post(url + "/organize", json={**body, "analyze": True}).status_code
+        == 502
+    )
+    assert client.get(url).json()["revision"] == 2
+
+
+def test_screen_order_survives_placement_revision_and_only_active_fields_render():
+    from studio.model import placed_spec
+
+    info = {
+        "hash": "synthetic",
+        "fields": [
+            {"id": "f0", "type": "text", "page": 1, "label": "Employer name"},
+            {"id": "f1", "type": "text", "page": 1, "label": "Employer name again"},
+        ],
+    }
+    spec = Spec.model_validate(
+        {
+            "questions": [
+                {
+                    "id": "qscreen",
+                    "prompt": "Are you employed?",
+                    "group": "Work",
+                    "type": "check",
+                },
+                {
+                    "id": "qname",
+                    "prompt": "Employer name",
+                    "group": "Work",
+                    "type": "text",
+                    "when": "qscreen",
+                    "required": True,
+                },
+            ],
+            "bindings": {"f0": {"question": "qname"}, "f1": {"question": "qname"}},
+        }
+    )
+    items = [
+        {
+            "type": "text",
+            "label": f["label"],
+            "page": 1,
+            "box": [0, i / 2, 0.5, 0.05],
+            "origin": f["id"],
+        }
+        for i, f in enumerate(info["fields"])
+    ]
+    updated = placed_spec(info, items, previous=spec)
+    updated.check(info)
+    assert updated == spec
+    assert resolve(updated, {"qname": "Hidden"}) == {"f0": "", "f1": ""}
+    with pytest.raises(ValueError, match="Required"):
+        resolve(updated, {"qscreen": True})
+    assert resolve(updated, {"qscreen": True, "qname": "Example"}) == {
+        "f0": "Example",
+        "f1": "Example",
+    }

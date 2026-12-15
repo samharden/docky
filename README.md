@@ -17,7 +17,15 @@ Turn blank PDFs, scans and photos into reusable interviews. Create a packet, sha
 
 Use **Map fields → Edit mapping → Show this question** to select a controlling answer. Use checked or unchecked for boxes. Other answers support has an answer, equals, does not equal or contains. Comparisons ignore case and surrounding spaces. A blank answer does not satisfy a negative comparison. Nested rules are supported. Hidden answers are cleared and hidden required fields are skipped. Circular rules cannot be saved. Use native Docky packages for advanced conditions.
 
-**Organize with Jev** offers duplicate answers, section labels and conditional follow-ups. Preview each group of up to eight questions. Analysis is optional and uses your TypeSafe key. It sends the displayed question metadata and candidate prompts. It excludes answer values and PDF pages. Each analysis can incur charges. Select proposals and apply them in a new revision. Check all changes before sharing. The packet matcher and manual rule editor work without a key.
+### Review an entire interview with Jev
+
+1. Open a mapped PDF or a combined packet. Choose **Map fields → Organize with Jev**. Use **Preview data to be sent** to inspect any group. The preview stays local.
+2. Choose **Analyze entire interview** or expand the preview to analyze one group. Docky looks across the current interview for earlier compatible questions, including those in other packet documents. It sends up to eight target questions per request to TypeSafe using your configured key. Each request may incur charges. You can pause between groups or retry unfinished groups while the dialog is open. Closing the dialog discards unapplied suggestions.
+3. Review each match and its PDF locations. For example, reuse the petitioner's full name for a printed name field, keeping the respondent separate. Accepting a match links both sets of fields to one answer and preserves required and review flags. Conflicting suggestions cannot be selected together.
+4. Review **Conditions** based on earlier checkboxes, choice options or answered text questions. **Screening questions** are editable, interview-only checkboxes for common topics such as children and employment. Select the follow-ups that should appear when checked. Docky inserts one screen before its first selected follow-up. Existing conditional questions and their controllers are protected from merging and replacement rules.
+5. Choose **Apply selected** to save one new revision. Check both paths in **Interview** and inspect a generated PDF before sharing. Editing a packet leaves the source interviews unchanged.
+
+The request includes question and neighboring text, groups (which may include document names), formats, field labels, page numbers, candidate rules and choice labels. Review these for private information. The organizer excludes interview answers, submissions and PDF pages. The packet matcher and manual rule editor work without an API key.
 
 **Pilot for fictional data only.** Use the Florida form as a regression fixture. Verify revision and suitability independently before any real use. Template approval in this app does not establish legal accuracy or make a document filing-ready.
 
