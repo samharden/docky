@@ -2,6 +2,8 @@
 
 **December 14, 2026 · Single-owner pilot · Use fictional information only**
 
+See the [open recovery and rotation findings](docs/ENCRYPTION_OPEN_ISSUES.md) for five unresolved cases, reproduction steps and acceptance tests.
+
 Docky now requires an owner login for the library, documents, API, downloads, submissions and settings. The first release left the local library open to any browser that could reach its loopback server. Hosted mode used HTTP Basic with a fixed username. This update replaces those behaviors. A login alone does not protect database copies, forwarded invitations or documents sent to outside services.
 
 This review covered application code, configuration and local functional checks. It does not certify compliance, evaluate individual client matters or establish that a particular production deployment is safe. No client data was sent to a third party for this review.

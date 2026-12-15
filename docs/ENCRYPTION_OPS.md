@@ -2,6 +2,8 @@
 
 **Single-owner pilot · Use fictional information only · Stop before migrating real data**
 
+**Before recovery or rotation**, read the [open maintenance findings](ENCRYPTION_OPEN_ISSUES.md). Pause all writers through verification, use fresh manifest paths and retain all old keys. Verify restored copies in a new process with the actual deployment settings before relying on them.
+
 Docky provides application-level envelope encryption at rest for both local SQLite and hosted PostgreSQL libraries. A person who obtains only the encrypted database, a database dump, or a new backup cannot read protected content without separately controlled wrapping keys. Alterations and attempts to swap encrypted values across rows, columns, revisions, or libraries fail authenticated decryption.
 
 > **Important limitations:** This is server-side encryption. Docky still decrypts authorized content in memory to render previews, generate PDFs, support review, and serve downloads. Encryption at rest **cannot** protect against a compromised running app, an authorized owner, a leaked active invitation link, an unlocked workstation, or files already downloaded by an owner or recipient. It does not authenticate recipients, prevent whole-database rollback, or make Docky ready for confidential matters by itself. See [SECURITY.md](../SECURITY.md).

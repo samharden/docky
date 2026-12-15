@@ -2,6 +2,8 @@
 
 Docky is a single-owner pilot. Start with fictional answers and trusted blank forms. The hosted library starts empty. Your computer’s projects and Jev key stay on your computer.
 
+**Use `main` for the encrypted pilot.** The encryption work has been merged. Review the [open recovery and rotation findings](ENCRYPTION_OPEN_ISSUES.md) before any deployment. Keep previews isolated and use only fictional data.
+
 ## Hosted owner sign-in
 
 Docky skips [local account setup](../README.md#first-local-sign-in) on Vercel. It never creates or reads `owner-setup.code` in hosted mode. Leave your local data directory, setup code and SQLite database on your computer.
@@ -10,20 +12,40 @@ Set a unique `DOCKY_ADMIN_PASSWORD` of at least 20 characters for each independe
 
 ## Push the repository
 
-If you have the repository open in GitHub Desktop, choose **Publish repository** and select the visibility you want. From the command line, create an empty GitHub repository first, then run the following in the Docky checkout, replacing OWNER and REPO.
+1. Review `git status --short`, `git ls-files` and the history of the branch you plan to publish. Check for credentials, recovery files, private PDFs, identifying screenshots and commit email addresses. Run a history-aware secret scan before sharing. Keep maintenance files outside the checkout. Add `library.json`, `*.recovery.json`, `*-manifest.json` and `*.manifest.json` to `.gitignore` if missing. Vercel exclusions do not control Git. Avoid bulk staging.
+2. Review and commit the documentation you want included. Untracked files and uncommitted edits stay local. Check the [MIT license](../LICENSE), [third-party fixture credits](../README.md#fixture-provenance) and [test workflow](../.github/workflows/test.yml).
+3. Create an [empty private GitHub repository](https://docs.github.com/en/migrations/importing-source-code/using-the-command-line-to-import-source-code/adding-locally-hosted-code-to-github). Docky already has a README, license and ignore file. For a checkout with no remote, replace OWNER and REPO below. These commands publish the local `main` branch.
 
-```sh
-git remote add origin https://github.com/OWNER/REPO.git
-git push -u origin main
-```
+   ```sh
+   git remote add origin https://github.com/OWNER/REPO.git
+   git push -u origin main
+   ```
 
-If you received the Git bundle, run `git clone Docky.bundle Docky` and `cd Docky` first. Use `git remote set-url origin https://github.com/OWNER/REPO.git` instead of adding a second origin. The source ZIP also works after extraction and Git initialization. Never upload a working data folder or key.
+4. Keep `main` as the default branch. Check the **Check Docky** workflow and review the [open findings](ENCRYPTION_OPEN_ISSUES.md). Publishing source does not require a Vercel connection.
 
-## Deploy
+## Preview the encrypted pilot
+
+Use a dedicated test project with no production database or secrets. The [Vercel Git integration](https://vercel.com/docs/git) can deploy the production branch as soon as you import a repository. To test a reviewed commit, defer Git integration and use a [CLI preview](https://vercel.com/docs/cli/deploy) from a reviewed source export. This keeps local libraries and untracked files out of the upload.
+
+1. After reviewing the commit, export only its tracked files from the repository root.
+
+   ```sh
+   preview_dir="$(mktemp -d)"
+   git archive main | tar -x -C "$preview_dir"
+   cd "$preview_dir"
+   vercel link
+   ```
+
+2. [Link](https://vercel.com/docs/cli/link) to a separate test project. Complete steps 1–5 of [hosted setup](#configure-the-hosted-project) below. Run the maintenance commands in a separate shell at the original repo root on the same revision. The export does not include your Python environment. Set values for **Preview** on the test project. A source export has no Git branch metadata, so avoid branch-specific overrides here. Keep Jev disabled.
+3. Enable [Deployment Protection](https://vercel.com/docs/deployment-protection) for previews. Run `vercel deploy` without `--prod`. Check that the URL is a protected preview. Private repository visibility alone does not restrict the deployed site. Standard Protection excludes production domains.
+4. Perform the access checks below. Authorize the test browser through Vercel protection before checking the recipient experience. Keep the preview private and use fictional submissions. Do not weaken protection to make a link accessible.
+
+## Configure the hosted project
 
 1. Create a dedicated Postgres database or branch. A pooled Postgres connection string with TLS is suitable. You can use [a Postgres integration in Vercel Marketplace](https://vercel.com/docs/postgres) or a provider you already use. The database role must be able to create and update tables, indexes and sequences. Use a new database for this app.
-2. In [Vercel’s project importer](https://vercel.com/new), select the GitHub repository. Keep the repository root as the root directory. The [FastAPI preset](https://vercel.com/docs/frameworks/backend/fastapi), Python entry point and frontend build are configured in this repo. Use Node 24 for the build. Leave the output directory unset.
-3. Add the following [server environment variables](https://vercel.com/docs/environment-variables) in the project settings. Keep production credentials out of preview deployments. For previews use a separate disposable database and password.
+2. For the isolated preview, use the linked test project. For a later Git deployment after release review, select the repository in [Vercel’s project importer](https://vercel.com/new) and verify the production branch. Use the repository root, the [FastAPI preset](https://vercel.com/docs/frameworks/backend/fastapi), Node 24 and no output directory override. The Python entry point and frontend build are configured in this repo.
+3. In a trusted maintenance shell with Docky's Python dependencies installed, configure `DATABASE_URL`, `DOCKY_KEY_PROVIDER=master-key` and `DOCKY_MASTER_KEY` for the new database. Keep secrets out of Git and command history. Provision once with `.venv/bin/python -m studio.encrypt_cli init --postgres-env DATABASE_URL`. Save the returned library ID and initial key ID. Never run initialization against an existing library. See the [operations guide](ENCRYPTION_OPS.md) for migration.
+4. Configure the following [server environment variables](https://vercel.com/docs/environment-variables) for the intended environment. Use the same database and master secret as the matching provisioning step. Never reuse production credentials in a preview.
 
 | Variable | Value |
 | --- | --- |
@@ -31,13 +53,13 @@ If you received the Git bundle, run `git clone Docky.bundle Docky` and `cd Docky
 | `DOCKY_ADMIN_USERNAME` | Optional. Defaults to `docky`. Use a unique owner name. |
 | `DOCKY_ADMIN_PASSWORD` | A unique random password, at least 20 characters. Generate one with `openssl rand -hex 24`. |
 | `DOCKY_KEY_PROVIDER` | Key provider for application-level encryption at rest: `master-key` (recommended single-owner hosted setup) or `command`. See [ENCRYPTION_OPS.md](ENCRYPTION_OPS.md). |
-| `DOCKY_MASTER_KEY` | Independently generated 32-byte random secret in canonical standard Base64 (44 chars, e.g. `openssl rand -base64 32`). Generate once in a trusted password manager or offline tool, store separately from the database, and configure as a production-only [Vercel Sensitive Environment Variable](https://vercel.com/docs/environment-variables/sensitive-environment-variables). Use an independent disposable secret and database for previews. Never derive from `DOCKY_ADMIN_PASSWORD`. |
+| `DOCKY_MASTER_KEY` | Independently generated 32-byte random secret in canonical standard Base64 (44 characters). Generate once per installation in a trusted password manager or offline tool. Store separately from the database and configure as a [Vercel Secret](https://vercel.com/docs/environment-variables/sensitive-environment-variables). Scope the production key to Production only. Use an independent disposable key and database for Preview. Never derive the key from `DOCKY_ADMIN_PASSWORD`. |
 | `DOCKY_LIBRARY_ID` | Immutable 32-hex library ID output by `python -m studio.encrypt_cli init --postgres-env DATABASE_URL` (or `migrate`). |
 | `DOCKY_ALLOWED_KEY_IDS` | Comma-separated approved wrapping key IDs (e.g., `v1`, or `v1,v2` during key rotation). |
 | `TYPESAFE_API_KEY` | Optional. Enables opt-in Jev requests. Leave unset to use local rules only. |
 
-4. Provision the fresh encrypted database explicitly once using `.venv/bin/python -m studio.encrypt_cli init --postgres-env DATABASE_URL` (passing the environment variable name, never the raw URI on the command line) — or migrate an existing database via `studio.encrypt_cli migrate`. Save the printed `library_id` in `DOCKY_LIBRARY_ID`, and immediately export an offline recovery package (`export-recovery`), store the recovery passphrase separately, and retain a separate encrypted database backup. Never run migrations inside a web request and never prompt for recovery material in a public form.
-5. Deploy. If the integration was attached after the first build, redeploy. Open the HTTPS production URL and sign in with your configured username (default **docky**) and password. Missing, malformed, or changed `DOCKY_MASTER_KEY` or missing required settings produce a 503 response. Changing `DOCKY_MASTER_KEY` alone locks out the existing database — follow the master-secret replacement procedure in [ENCRYPTION_OPS.md](ENCRYPTION_OPS.md). See [Git deployment behavior](https://vercel.com/docs/git) before pushing subsequent changes.
+5. Set `DOCKY_LIBRARY_ID` and `DOCKY_ALLOWED_KEY_IDS` in the maintenance shell too. Follow the [backup and recovery instructions](ENCRYPTION_OPS.md#4-protected-backup-and-disaster-recovery). Store the offline recovery package, its passphrase and the database backup separately. Never prompt for recovery material in a public form.
+6. For a preview, return to the [preview instructions](#preview-the-encrypted-pilot). For a reviewed release, deploy and verify the URL before signing in. Redeploy after changing environment settings. Changing only `DOCKY_MASTER_KEY` will lock out an existing database. Read the [open findings](ENCRYPTION_OPEN_ISSUES.md) before attempting a key change.
 
 ## Verify access
 
