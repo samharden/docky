@@ -226,4 +226,4 @@ If you change Docky and push your own repository, check what you are publishing 
 
 - Review `git status --short` and the files you are adding. Never commit `.env` files, `.local/`, recovery files (`*.recovery.json`), `library.json`, private PDFs or screenshots with personal details. Docky's `.gitignore` already excludes the common ones.
 - Run a secret scanner over the history before making a repository public.
-- Check the [MIT license](../LICENSE), the [fixture credits](../README.md#fixture-provenance) and the [test workflow](../.github/workflows/test.yml).
+- Check the [MIT license](../LICENSE) and the [fixture credits](../README.md#fixture-provenance).
