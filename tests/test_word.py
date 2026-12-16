@@ -6,7 +6,7 @@ import pytest
 from conftest import login
 from fastapi.testclient import TestClient
 
-from studio import api, word
+from studio import api, hosted, word
 
 
 @pytest.fixture
@@ -2494,10 +2494,16 @@ def test_review_finding1_operation_id_idempotency_and_mismatch(client):
         }
     )
 
-    # Before commit: not_found & certain (local SQLite)
+    # Before commit: local SQLite is certain not_found; hosted mode is conservatively unknown
     st0 = client.get(f"/api/projects/{p['id']}/revise-word/{op_id}")
     assert st0.status_code == 200
-    assert st0.json()["status"] == "not_found"
+    st0_body = st0.json()
+    if hosted.HOSTED:
+        assert st0_body["status"] == "unknown"
+        assert st0_body["certain"] is False
+    else:
+        assert st0_body["status"] == "not_found"
+        assert st0_body["certain"] is True
 
     # First copy commit
     r1 = client.post(

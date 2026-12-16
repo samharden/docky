@@ -835,8 +835,9 @@ def placed_spec(info, items, previous=None, original_labels=None):
                 continue
             old = questions[parent]
             if any(b.question == old.id for b in prior.bindings.values()):
+                kind_label = "checkbox" if old.type == "check" else "field"
                 raise ValueError(
-                    f"Keep a field for “{old.prompt}” or remove its conditional rules in Map fields first."
+                    f"Keep a {kind_label} for “{old.prompt}” or remove its conditional rules in Map fields first."
                 )
             variants[old.id] = {old.type: old}
             active.add(old.id)
