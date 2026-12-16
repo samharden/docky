@@ -1942,7 +1942,3 @@ test("review finding 3: ordinary line break alone, numbered list alone, and clea
     ).toBeVisible();
   }
 });
-
-
-
-

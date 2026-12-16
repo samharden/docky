@@ -992,4 +992,3 @@ test("Mapper and server block impossible and invalid leap visibility dates while
   });
   expect(complete.status()).toBe(200);
 });
-

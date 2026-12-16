@@ -1575,6 +1575,3 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
     finally:
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
-
-
-

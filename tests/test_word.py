@@ -2797,10 +2797,3 @@ def test_review_finding5_historical_read_actual_head_unshared_and_protected(clie
     assert by_rev_p[1]["status"] == "copy-only"
     assert by_rev_p[1]["sourceChanged"] is True
     assert by_rev_p[1]["reason"]
-
-
-
-
-
-
-
