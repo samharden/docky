@@ -516,3 +516,79 @@ test("validateRules rejects invalid visibility dates for equals/not_equals while
   assert.equal(validateRules(mk("contains", "2030-07")), null);
   assert.equal(validateRules(mk("answered", "")), null);
 });
+
+test("legacy unpadded dates are rejected for new authoring but interpreted consistently for stored specs", () => {
+  // Strict parsing rejects unpadded dates
+  assert.equal(parseDateKey("7/4/2030"), null);
+  assert.equal(parseDateKey("2030-7-4"), null);
+  // Legacy parsing accepts valid calendar dates without leading zeros and still rejects impossible dates
+  assert.equal(parseDateKey("7/4/2030", { allowLegacy: true }), "2030-07-04");
+  assert.equal(parseDateKey("2030-7-4", { allowLegacy: true }), "2030-07-04");
+  assert.equal(parseDateKey("2/29/2028", { allowLegacy: true }), "2028-02-29");
+  assert.equal(parseDateKey("2/30/2030", { allowLegacy: true }), null);
+  assert.equal(parseDateKey("2/29/2029", { allowLegacy: true }), null);
+  assert.equal(toISODate("7/4/2030", { allowLegacy: true }), "2030-07-04");
+  assert.equal(toUSDate("7/4/2030", { allowLegacy: true }), "07/04/2030");
+
+  // Strict authoring validation rejects unpadded dates in fixed default, rule match, and rule result
+  assert.ok(
+    validateRules([
+      { id: "q0", prompt: "Event", type: "text", format: "date", default: "7/4/2030" },
+    ]),
+  );
+  assert.ok(
+    validateRules([
+      { id: "q0", prompt: "Event", type: "text", format: "date" },
+      {
+        id: "q1",
+        prompt: "Follow up",
+        type: "text",
+        default_rules: [
+          { when: "q0", operator: "equals", match: "7/4/2030", value: "Bring ID" },
+        ],
+      },
+    ]),
+  );
+  assert.ok(
+    validateRules([
+      { id: "q0", prompt: "Event", type: "text", format: "date" },
+      {
+        id: "q1",
+        prompt: "Follow up",
+        type: "text",
+        format: "date",
+        default_rules: [
+          { when: "q0", operator: "answered", match: "", value: "7/4/2030" },
+        ],
+      },
+    ]),
+  );
+
+  // Stored legacy specs evaluate consistently without dropping defaults
+  const plan = compile([
+    { id: "q0", prompt: "Event", type: "text", format: "date", default: "7/4/2030" },
+    {
+      id: "q1",
+      prompt: "Note",
+      type: "text",
+      default_rules: [
+        { when: "q0", operator: "equals", match: "7/4/2030", value: "Bring ID" },
+      ],
+    },
+    {
+      id: "q2",
+      prompt: "Follow up date",
+      type: "text",
+      format: "date",
+      default_rules: [
+        { when: "q0", operator: "answered", match: "", value: "7/4/2030" },
+      ],
+    },
+  ]);
+  const st = initialize(plan, { mode: "new", today: "2030-07-04" });
+  assert.equal(st.answers.q0, "2030-07-04");
+  assert.equal(st.answers.q1, "Bring ID");
+  assert.equal(st.answers.q2, "2030-07-04");
+  assert.equal(st.review.q0, "07/04/2030");
+  assert.equal(st.review.q2, "07/04/2030");
+});

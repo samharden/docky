@@ -102,15 +102,19 @@ class Question(Strict):
 
 _ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _US_DATE_RE = re.compile(r"^(\d{2})/(\d{2})/(\d{4})$")
+_LEGACY_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+_LEGACY_US_DATE_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 
 
-def parse_date_key(value: str) -> str | None:
+def parse_date_key(value: str, *, allow_legacy: bool = False) -> str | None:
     if not isinstance(value, str):
         return None
     s = value.strip()
-    if m := _ISO_DATE_RE.fullmatch(s):
+    iso_re = _LEGACY_ISO_DATE_RE if allow_legacy else _ISO_DATE_RE
+    us_re = _LEGACY_US_DATE_RE if allow_legacy else _US_DATE_RE
+    if m := iso_re.fullmatch(s):
         y, mo, d = int(m[1]), int(m[2]), int(m[3])
-    elif m := _US_DATE_RE.fullmatch(s):
+    elif m := us_re.fullmatch(s):
         mo, d, y = int(m[1]), int(m[2]), int(m[3])
     else:
         return None
@@ -132,7 +136,10 @@ def static_default_key(q: Question):
         if q.default_today:
             return ("date_today", "")
         if isinstance(q.default, str) and q.default.strip():
-            return ("date", parse_date_key(q.default) or q.default.strip())
+            return (
+                "date",
+                parse_date_key(q.default, allow_legacy=True) or q.default.strip(),
+            )
         return ("date", "")
     return ("text", q.default.strip() if isinstance(q.default, str) else "")
 
@@ -154,6 +161,7 @@ def _check_default_value(
     multiline: set[str],
     *,
     allow_empty_check: bool = True,
+    allow_repairable_dates: bool = False,
 ):
     if value_today:
         if q.type != "text" or q.format != "date":
@@ -175,7 +183,11 @@ def _check_default_value(
                 raise ValueError(
                     "Use up to 1,500 characters for a default value and only use line breaks in multiline answers."
                 )
-            if q.type == "text" and q.format != "text":
+            if (
+                q.type == "text"
+                and q.format != "text"
+                and not (allow_repairable_dates and q.format == "date")
+            ):
                 formatted(q, value.strip())
 
 
@@ -216,7 +228,13 @@ class Spec(Strict):
                 raise ValueError(
                     "Text transform is only available on text and dropdown fields."
                 )
-            _check_default_value(q, q.default, q.default_today, multiline)
+            _check_default_value(
+                q,
+                q.default,
+                q.default_today,
+                multiline,
+                allow_repairable_dates=allow_repairable_conditions,
+            )
             if q.preset or q.options:
                 if q.type == "check":
                     raise ValueError("Checkboxes cannot have dropdown options.")
@@ -283,10 +301,12 @@ class Spec(Strict):
                         raise ValueError(
                             f"Enter a comparison value for {q.prompt}."
                         )
-                    if parent.type == "text" and parent.format in (
-                        "date",
-                        "number",
-                        "currency",
+                    if (
+                        parent.type == "text"
+                        and parent.format in ("date", "number", "currency")
+                        and not (
+                            allow_repairable_conditions and parent.format == "date"
+                        )
                     ):
                         formatted(parent, rule.match.strip())
                 _check_default_value(
@@ -295,6 +315,7 @@ class Spec(Strict):
                     rule.value_today,
                     multiline,
                     allow_empty_check=False,
+                    allow_repairable_dates=allow_repairable_conditions,
                 )
         visit_state: dict[str, int] = {}
 
@@ -373,6 +394,18 @@ class Spec(Strict):
         }
         for q in self.questions:
             if (
+                q.type == "text"
+                and q.format == "date"
+                and not q.default_today
+                and isinstance(q.default, str)
+                and q.default.strip()
+                and parse_date_key(q.default) is None
+            ):
+                return (
+                    f'“{q.prompt}” has an invalid or legacy default date “{q.default}”. '
+                    "Use a valid date (MM/DD/YYYY or YYYY-MM-DD) in Map fields."
+                )
+            if (
                 q.when
                 and q.when in keys
                 and q.operator in ("equals", "not_equals")
@@ -404,6 +437,18 @@ class Spec(Strict):
                     parent = keys[rule.when]
                     return (
                         f'“{q.prompt}” compares “{parent.prompt}” with an invalid date “{rule.match}”. '
+                        "Use a valid date (MM/DD/YYYY or YYYY-MM-DD) in Map fields."
+                    )
+                if (
+                    q.type == "text"
+                    and q.format == "date"
+                    and not rule.value_today
+                    and isinstance(rule.value, str)
+                    and rule.value.strip()
+                    and parse_date_key(rule.value) is None
+                ):
+                    return (
+                        f'“{q.prompt}” sets an invalid or legacy default date “{rule.value}”. '
                         "Use a valid date (MM/DD/YYYY or YYYY-MM-DD) in Map fields."
                     )
             checks = []
@@ -578,12 +623,12 @@ def _visibility_matches(q: Question, parent: Question, answers) -> bool:
         if not match_raw:
             return False
         if q.operator in ("equals", "not_equals"):
-            mk = parse_date_key(match_raw)
+            mk = parse_date_key(match_raw, allow_legacy=True)
             if mk is None:
                 return False
             return dk == mk if q.operator == "equals" else dk != mk
         if q.operator == "contains":
-            mk = parse_date_key(match_raw)
+            mk = parse_date_key(match_raw, allow_legacy=True)
             needle = mk if mk is not None else match_raw.lower()
             return needle in dk
         return False

@@ -1259,7 +1259,154 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_sqlite(
             assert rs["status"] == "unavailable" and rs["source_version"] is None
 
 
-def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres():
+@pytest.mark.parametrize("location", ["comparison", "fixed", "result"])
+def test_legacy_v4_word_upgrade_keeps_unpadded_default_dates_readable_sqlite(
+    tmp_path, monkeypatch, location
+):
+    from studio import encrypt_cli, hosted, keystore, storage
+
+    if hosted.HOSTED:
+        pytest.skip("Local SQLite v4 upgrade test")
+
+    monkeypatch.setattr(api, "HOME", tmp_path)
+    with TestClient(
+        api.app, headers={"X-Docky": "local"}, base_url="https://testserver"
+    ) as c:
+        with monkeypatch.context() as init:
+            init.setattr(
+                storage,
+                "SQLITE_SCHEMA",
+                storage.SQLITE_SCHEMA.replace(storage.SQLITE_WORD_HISTORY_DDL, ""),
+            )
+            init.setattr(storage, "SCHEMA_VERSION", 4)
+            login(c)
+        assert c.get("/api/health").json()["wordRevisionHistory"] == 0
+
+        source = _make_simple_docx("{{ event }} and {{ follow_up }}")
+        p = _ok_json(
+            c.post(
+                "/api/projects",
+                files={"file": ("legacy-dates.docx", source)},
+            )
+        )
+        pid = p["id"]
+        url = "/api/projects/" + pid
+        spec = Spec.model_validate(p["spec"])
+        first, second = spec.questions[:2]
+        first.format = "date"
+        if location == "comparison":
+            second.default_rules = [
+                DefaultRule(
+                    when=first.id, operator="equals", match="7/4/2030", value="Bring ID"
+                )
+            ]
+        elif location == "fixed":
+            first.default = "7/4/2030"
+        else:
+            second.format = "date"
+            second.default_rules = [
+                DefaultRule(when=first.id, operator="answered", value="7/4/2030")
+            ]
+
+        # Newly authored saves must remain strict and reject unpadded dates
+        strict_res = c.post(
+            url + "/save", json={"revision": 1, "spec": spec.model_dump()}
+        )
+        assert strict_res.status_code == 422
+
+        # Recreate revision 2 as stored by the pre-refactor save API
+        with api.db() as con:
+            crypto = api.crypto_for(con)
+            enc = crypto.encrypt_json_str(
+                storage.ctx_revision(crypto.library_id, pid, 2, "spec"),
+                spec.model_dump_json(),
+            )
+            con.execute(
+                "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)", (pid, 2, enc)
+            )
+        assert _ok_json(c.get(url))["revision"] == 2
+        assert c.get(url + "/pdf/source").content == source
+
+        provider = keystore.get_provider()
+        pre = encrypt_cli.upgrade_word_history_schema(
+            home=api.HOME, provider=provider, dry_run=True
+        )
+        assert pre["status"] == "preflight"
+        assert pre["word_revisions_to_verify"] == 2
+        assert pre["word_revisions_unavailable"] == 0
+
+        upg = encrypt_cli.upgrade_word_history_schema(
+            home=api.HOME, provider=provider, dry_run=False
+        )
+        assert upg["status"] == "upgraded"
+        assert upg["counts"]["word_revisions_verified"] == 2
+        assert upg["counts"]["word_revisions_unavailable"] == 0
+
+        opened = c.get(url)
+        assert opened.status_code == 200, opened.text
+        data = opened.json()
+        assert data["revision"] == 2
+        assert any("7/4/2030" in b for b in data["blockers"])
+        assert c.get(url + "/pdf/source").content == source
+        assert c.get(url + "/pdf/source?revision=1").content == source
+
+        # Generation and sharing stay blocked until the legacy date is repaired
+        assert (
+            c.post(
+                url + "/render",
+                json={"revision": 2, "answers": {"q0": "2030-07-04", "q1": "Bring ID"}},
+            ).status_code
+            == 409
+        )
+        assert (
+            c.post(
+                url + "/links",
+                json={"revision": 2, "hours": 24, "public": False},
+            ).status_code
+            == 409
+        )
+
+        # Repair to canonical MM/DD/YYYY creates revision 3 while preserving r1 & r2 sources
+        fixed_spec = data["spec"]
+        if location == "comparison":
+            fixed_spec["questions"][1]["default_rules"][0]["match"] = "07/04/2030"
+        elif location == "fixed":
+            fixed_spec["questions"][0]["default"] = "07/04/2030"
+        else:
+            fixed_spec["questions"][1]["default_rules"][0]["value"] = "07/04/2030"
+        repaired = _ok_json(
+            c.post(url + "/save", json={"revision": 2, "spec": fixed_spec})
+        )
+        assert repaired["revision"] == 3
+        assert not repaired["blockers"]
+        assert c.get(url + "/pdf/source?revision=1").content == source
+        assert c.get(url + "/pdf/source?revision=2").content == source
+        render_answers = (
+            {"q0": "2030-07-04", "q1": "2030-07-04"}
+            if location == "result"
+            else {"q0": "2030-07-04", "q1": "Bring ID"}
+        )
+        assert (
+            c.post(
+                url + "/render",
+                json={"revision": 3, "answers": render_answers},
+            ).status_code
+            == 200
+        )
+
+        # Non-date malformed defaults still fail source matching closed
+        bad_email = Spec.model_validate(p["spec"])
+        bad_email.questions[0].format = "email"
+        bad_email.questions[0].default = "not-an-email"
+        assert not encrypt_cli._word_revision_matches_source(
+            bad_email.model_dump_json(), word.inspect(source)
+        )
+
+
+@pytest.mark.parametrize(
+    "case", ["visibility", "comparison", "fixed", "result"]
+)
+def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(case):
     import os
     from urllib.parse import parse_qsl, quote, urlencode, urlparse, urlunparse
     from uuid import uuid4
@@ -1273,7 +1420,7 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
     if not hosted.HOSTED:
         pytest.skip("Hosted Postgres only")
     dsn = os.environ["DATABASE_URL"]
-    schema = f"v4_rules_rehearsal_{uuid4().hex[:8]}"
+    schema = f"v4_rules_rehearsal_{case}_{uuid4().hex[:8]}"
     parsed = urlparse(dsn)
     q = dict(parse_qsl(parsed.query))
     q["options"] = f"-c search_path={schema}"
@@ -1287,67 +1434,85 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
             psycopg.connect(scoped_dsn, row_factory=hosted.row_factory) as raw,
             raw.transaction(),
         ):
-                v4_ddl = storage.POSTGRES_SCHEMA.replace(
-                    storage.POSTGRES_WORD_HISTORY_DDL, ""
-                )
-                raw.execute(v4_ddl)
-                wcon = hosted.Connection(raw)
-                crypto = storage.provision_new_library(
-                    wcon, hosted_mode=True, provider=iso_provider
-                )
-                lib = crypto.library_id
-                source = _make_simple_docx("{{ event }} and {{ follow_up }}")
-                info = word.inspect(source)
-                spec = propose(info)
-                spec.questions[0].format = "date"
-                spec.questions[1].when = spec.questions[0].id
-                spec.questions[1].operator = "not_equals"
-                spec.questions[1].match = "2030-02-30"
-                spec.questions[1].required = True
-                pid = uuid4().hex
-                wcon.execute(
-                    "INSERT INTO workspaces(id,name) VALUES(?,?)",
-                    (pid, crypto.encrypt_text(storage.ctx_workspace(lib, pid), "PG WS")),
-                )
-                wcon.execute(
-                    "INSERT INTO projects(id,name,info,source,page_count,field_count,part_count) "
-                    "VALUES(?,?,?,?,?,?,?)",
-                    (
-                        pid,
-                        crypto.encrypt_text(
-                            storage.ctx_project(lib, pid, "name"), "legacy.docx"
-                        ),
-                        crypto.encrypt_json(
-                            storage.ctx_project(lib, pid, "info"), info
-                        ),
-                        crypto.encrypt_bytes(
-                            storage.ctx_project(lib, pid, "source"), source
-                        ),
-                        0,
-                        2,
-                        0,
+            v4_ddl = storage.POSTGRES_SCHEMA.replace(
+                storage.POSTGRES_WORD_HISTORY_DDL, ""
+            )
+            raw.execute(v4_ddl)
+            wcon = hosted.Connection(raw)
+            crypto = storage.provision_new_library(
+                wcon, hosted_mode=True, provider=iso_provider
+            )
+            lib = crypto.library_id
+            source = _make_simple_docx("{{ event }} and {{ follow_up }}")
+            info = word.inspect(source)
+            r1_spec = propose(info)
+            spec = propose(info)
+            first, second = spec.questions[:2]
+            first.format = "date"
+            if case == "visibility":
+                second.when = first.id
+                second.operator = "not_equals"
+                second.match = "2030-02-30"
+                second.required = True
+            elif case == "comparison":
+                second.default_rules = [
+                    DefaultRule(
+                        when=first.id, operator="equals", match="7/4/2030", value="Bring ID"
+                    )
+                ]
+            elif case == "fixed":
+                first.default = "7/4/2030"
+            else:
+                second.format = "date"
+                second.default_rules = [
+                    DefaultRule(when=first.id, operator="answered", value="7/4/2030")
+                ]
+            pid = uuid4().hex
+            wcon.execute(
+                "INSERT INTO workspaces(id,name) VALUES(?,?)",
+                (pid, crypto.encrypt_text(storage.ctx_workspace(lib, pid), "PG WS")),
+            )
+            wcon.execute(
+                "INSERT INTO projects(id,name,info,source,page_count,field_count,part_count) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    pid,
+                    crypto.encrypt_text(
+                        storage.ctx_project(lib, pid, "name"), "legacy.docx"
                     ),
-                )
-                wcon.execute(
-                    "INSERT INTO interviews(id,workspace,document,name,name_hmac) VALUES(?,?,?,?,?)",
-                    (
-                        pid,
-                        pid,
-                        pid,
-                        crypto.encrypt_text(
-                            storage.ctx_interview(lib, pid, pid, pid), "Main interview"
-                        ),
-                        crypto.interview_name_hmac(pid, "Main interview"),
+                    crypto.encrypt_json(
+                        storage.ctx_project(lib, pid, "info"), info
                     ),
-                )
+                    crypto.encrypt_bytes(
+                        storage.ctx_project(lib, pid, "source"), source
+                    ),
+                    0,
+                    2,
+                    0,
+                ),
+            )
+            wcon.execute(
+                "INSERT INTO interviews(id,workspace,document,name,name_hmac) VALUES(?,?,?,?,?)",
+                (
+                    pid,
+                    pid,
+                    pid,
+                    crypto.encrypt_text(
+                        storage.ctx_interview(lib, pid, pid, pid), "Main interview"
+                    ),
+                    crypto.interview_name_hmac(pid, "Main interview"),
+                ),
+            )
+            revs = [(1, spec)] if case == "visibility" else [(1, r1_spec), (2, spec)]
+            for rev_num, rev_spec in revs:
                 wcon.execute(
                     "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
                     (
                         pid,
-                        1,
+                        rev_num,
                         crypto.encrypt_json_str(
-                            storage.ctx_revision(lib, pid, 1, "spec"),
-                            spec.model_dump_json(),
+                            storage.ctx_revision(lib, pid, rev_num, "spec"),
+                            rev_spec.model_dump_json(),
                         ),
                     ),
                 )
@@ -1356,6 +1521,7 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
             library_id=lib, provider=iso_provider.name, allowed_key_ids=("v1",)
         )
 
+        expected_revs = len(revs)
         pre = encrypt_cli.upgrade_word_history_schema(
             postgres_dsn=scoped_dsn,
             dry_run=True,
@@ -1363,7 +1529,7 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
             trust=iso_trust,
         )
         assert pre["status"] == "preflight"
-        assert pre["word_revisions_to_verify"] == 1
+        assert pre["word_revisions_to_verify"] == expected_revs
         assert pre["word_revisions_unavailable"] == 0
 
         upg = encrypt_cli.upgrade_word_history_schema(
@@ -1373,7 +1539,7 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
             trust=iso_trust,
         )
         assert upg["status"] == "upgraded"
-        assert upg["counts"]["word_revisions_verified"] == 1
+        assert upg["counts"]["word_revisions_verified"] == expected_revs
         assert upg["counts"]["word_revisions_unavailable"] == 0
 
         ver = encrypt_cli.verify_encrypted_library(

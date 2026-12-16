@@ -42,6 +42,8 @@ const NUMBER_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/;
 const CURRENCY_RE = /^-?\$?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?$/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const US_DATE_RE = /^(\d{2})\/(\d{2})\/(\d{4})$/;
+const LEGACY_ISO_DATE_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})$/;
+const LEGACY_US_DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
 const DAYS_IN_MONTH = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 
 function isLeapYear(year) {
@@ -60,19 +62,22 @@ export function localTodayISO(now = new Date()) {
   return `${String(y).padStart(4, "0")}-${m}-${d}`;
 }
 
-export function parseDateKey(value) {
+export function parseDateKey(value, options = {}) {
   if (typeof value !== "string") return null;
   const s = value.trim();
+  const allowLegacy = Boolean(options?.allowLegacy);
+  const isoRe = allowLegacy ? LEGACY_ISO_DATE_RE : ISO_DATE_RE;
+  const usRe = allowLegacy ? LEGACY_US_DATE_RE : US_DATE_RE;
   let y = 0;
   let m = 0;
   let d = 0;
-  const iso = ISO_DATE_RE.exec(s);
+  const iso = isoRe.exec(s);
   if (iso) {
     y = Number(iso[1]);
     m = Number(iso[2]);
     d = Number(iso[3]);
   } else {
-    const us = US_DATE_RE.exec(s);
+    const us = usRe.exec(s);
     if (!us) return null;
     m = Number(us[1]);
     d = Number(us[2]);
@@ -83,13 +88,13 @@ export function parseDateKey(value) {
   return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
-export function toISODate(value) {
-  return parseDateKey(value) ?? "";
+export function toISODate(value, options = {}) {
+  return parseDateKey(value, options) ?? "";
 }
 
-export function toUSDate(value) {
+export function toUSDate(value, options = {}) {
   if (typeof value !== "string") return "";
-  const key = parseDateKey(value);
+  const key = parseDateKey(value, options);
   if (key) {
     return `${key.slice(5, 7)}/${key.slice(8, 10)}/${key.slice(0, 4)}`;
   }
@@ -334,6 +339,16 @@ export function validateRules(questions) {
   }
 
   for (const q of plan.questions) {
+    if (
+      q.type === "text" &&
+      q.format === "date" &&
+      !q.default_today &&
+      typeof q.default === "string" &&
+      q.default.trim() &&
+      !parseDateKey(q.default.trim())
+    ) {
+      return `Use a valid date (MM/DD/YYYY or YYYY-MM-DD) for ${q.prompt}.`;
+    }
     if (q.when) {
       const parent = plan.byId.get(q.when);
       const allowed = new Set(visibilityOperatorsFor(parent).map((o) => o.value));
@@ -377,6 +392,16 @@ export function validateRules(questions) {
           return `Check the ${parent.format} comparison for ${parent.prompt} in ${q.prompt}.`;
         }
       }
+      if (
+        q.type === "text" &&
+        q.format === "date" &&
+        !rule.value_today &&
+        typeof rule.value === "string" &&
+        rule.value.trim() &&
+        !parseDateKey(rule.value.trim())
+      ) {
+        return `Use a valid date (MM/DD/YYYY or YYYY-MM-DD) for ${q.prompt}.`;
+      }
     }
   }
   return null;
@@ -397,12 +422,12 @@ export function visibilityMatches(question, parent, answers) {
     const matchRaw = String(question.match ?? "").trim();
     if (!matchRaw) return false;
     if (question.operator === "equals" || question.operator === "not_equals") {
-      const mk = parseDateKey(matchRaw);
+      const mk = parseDateKey(matchRaw, { allowLegacy: true });
       if (!mk) return false;
       return question.operator === "equals" ? dk === mk : dk !== mk;
     }
     if (question.operator === "contains") {
-      const mk = parseDateKey(matchRaw);
+      const mk = parseDateKey(matchRaw, { allowLegacy: true });
       const needle = mk ?? matchRaw.toLowerCase();
       return dk.includes(needle);
     }
@@ -440,7 +465,7 @@ export function ruleMatches(rule, parent, answers, todayISO) {
       if (rule.operator === "before_today") return dk < tk;
       return dk > tk;
     }
-    const mk = parseDateKey(rule.match ?? "");
+    const mk = parseDateKey(rule.match ?? "", { allowLegacy: true });
     if (!mk) return false;
     switch (rule.operator) {
       case "equals":
@@ -525,7 +550,7 @@ function resolveDefaultValue(q, plan, visibleSet, answers, today) {
         const s = rule.value.trim();
         if (!s) return "";
         if (q.type === "text" && q.format === "date") {
-          return parseDateKey(s) ?? s;
+          return parseDateKey(s, { allowLegacy: true }) ?? s;
         }
         return s;
       }
@@ -539,7 +564,7 @@ function resolveDefaultValue(q, plan, visibleSet, answers, today) {
   if (typeof q.default === "string" && q.default.trim()) {
     const s = q.default.trim();
     if (q.type === "text" && q.format === "date") {
-      return parseDateKey(s) ?? s;
+      return parseDateKey(s, { allowLegacy: true }) ?? s;
     }
     return s;
   }
@@ -550,7 +575,7 @@ export function formatReviewValue(q, value) {
   if (q.type === "check") return value === true;
   let out = typeof value === "string" ? value : "";
   if (q.type === "text" && q.format === "date" && out) {
-    const parsed = parseDateKey(out);
+    const parsed = parseDateKey(out, { allowLegacy: true });
     if (parsed !== null) out = toUSDate(parsed);
   }
   if (q.type === "text" && out && q.transform) {

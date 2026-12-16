@@ -3,6 +3,7 @@ import {
   NO_MATCH_OPERATORS,
   OPERATOR_LABELS,
   TEXT_TRANSFORM_LABELS,
+  parseDateKey,
   ruleOperatorsFor,
   toISODate,
   toUSDate,
@@ -12,6 +13,41 @@ import {
   type Question,
   type TextTransform,
 } from "./types";
+
+function LegacyDateHint({
+  raw,
+  disabled,
+  onNormalize,
+}: {
+  raw: string;
+  disabled?: boolean;
+  onNormalize: (canonicalUS: string) => void;
+}) {
+  const trimmed = raw.trim();
+  if (!trimmed || parseDateKey(trimmed)) return null;
+  const legacyIso = parseDateKey(trimmed, { allowLegacy: true });
+  if (legacyIso) {
+    const canonical = toUSDate(legacyIso);
+    return (
+      <small className="warn" role="status">
+        Legacy date “{trimmed}” —{" "}
+        <button
+          type="button"
+          className="link"
+          disabled={disabled}
+          onClick={() => onNormalize(canonical)}
+        >
+          Update to {canonical}
+        </button>
+      </small>
+    );
+  }
+  return (
+    <small className="warn" role="status">
+      Invalid stored date “{trimmed}” — choose a valid date.
+    </small>
+  );
+}
 
 export { NO_MATCH_OPERATORS, TEXT_TRANSFORM_LABELS, ruleOperatorsFor };
 
@@ -168,21 +204,36 @@ export function DefaultValueInput({
           Default to today’s date
         </label>
         {!defaultToday && (
-          <label>
-            Default value
-            <input
-              aria-label="Default value"
-              type="date"
-              disabled={disabled}
-              value={typeof value === "string" ? toISODate(value) : ""}
-              onChange={(e) =>
-                onChange({
-                  default: e.target.value ? toUSDate(e.target.value) : "",
-                  default_today: false,
-                })
-              }
-            />
-          </label>
+          <>
+            <label>
+              Default value
+              <input
+                aria-label="Default value"
+                type="date"
+                disabled={disabled}
+                value={
+                  typeof value === "string"
+                    ? toISODate(value, { allowLegacy: true })
+                    : ""
+                }
+                onChange={(e) =>
+                  onChange({
+                    default: e.target.value ? toUSDate(e.target.value) : "",
+                    default_today: false,
+                  })
+                }
+              />
+            </label>
+            {typeof value === "string" && (
+              <LegacyDateHint
+                raw={value}
+                disabled={disabled}
+                onNormalize={(canonical) =>
+                  onChange({ default: canonical, default_today: false })
+                }
+              />
+            )}
+          </>
         )}
       </>
     );
@@ -413,54 +464,68 @@ export function DefaultRulesEditor({
               </select>
             </label>
             {needsMatch && (
-              <label>
-                Compare with
-                {parent?.type === "text" && parent.format === "date" ? (
-                  <input
-                    aria-label={`Rule ${num} match`}
-                    type="date"
-                    value={toISODate(rule.match)}
-                    onChange={(e) =>
-                      updateRule(idx, {
-                        match: e.target.value ? toUSDate(e.target.value) : "",
-                      })
+              <>
+                <label>
+                  Compare with
+                  {parent?.type === "text" && parent.format === "date" ? (
+                    <input
+                      aria-label={`Rule ${num} match`}
+                      type="date"
+                      value={toISODate(rule.match, { allowLegacy: true })}
+                      onChange={(e) =>
+                        updateRule(idx, {
+                          match: e.target.value ? toUSDate(e.target.value) : "",
+                        })
+                      }
+                    />
+                  ) : rule.operator !== "contains" && parentOpts.length > 0 ? (
+                    <select
+                      aria-label={`Rule ${num} match`}
+                      value={rule.match}
+                      onChange={(e) =>
+                        updateRule(idx, { match: e.target.value })
+                      }
+                    >
+                      <option value="">Choose an answer</option>
+                      {parentOpts.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      aria-label={`Rule ${num} match`}
+                      maxLength={200}
+                      inputMode={
+                        parent?.format === "number" ||
+                        parent?.format === "currency"
+                          ? "decimal"
+                          : undefined
+                      }
+                      placeholder={
+                        parent?.format === "currency"
+                          ? "e.g., 500.00"
+                          : parent?.format === "number"
+                            ? "e.g., 10"
+                            : "Answer to compare"
+                      }
+                      value={rule.match}
+                      onChange={(e) =>
+                        updateRule(idx, { match: e.target.value })
+                      }
+                    />
+                  )}
+                </label>
+                {parent?.type === "text" && parent.format === "date" && (
+                  <LegacyDateHint
+                    raw={rule.match}
+                    onNormalize={(canonical) =>
+                      updateRule(idx, { match: canonical })
                     }
-                  />
-                ) : rule.operator !== "contains" && parentOpts.length > 0 ? (
-                  <select
-                    aria-label={`Rule ${num} match`}
-                    value={rule.match}
-                    onChange={(e) => updateRule(idx, { match: e.target.value })}
-                  >
-                    <option value="">Choose an answer</option>
-                    {parentOpts.map((opt) => (
-                      <option key={opt} value={opt}>
-                        {opt}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    aria-label={`Rule ${num} match`}
-                    maxLength={200}
-                    inputMode={
-                      parent?.format === "number" ||
-                      parent?.format === "currency"
-                        ? "decimal"
-                        : undefined
-                    }
-                    placeholder={
-                      parent?.format === "currency"
-                        ? "e.g., 500.00"
-                        : parent?.format === "number"
-                          ? "e.g., 10"
-                          : "Answer to compare"
-                    }
-                    value={rule.match}
-                    onChange={(e) => updateRule(idx, { match: e.target.value })}
                   />
                 )}
-              </label>
+              </>
             )}
             {question.type === "check" ? (
               <label>
@@ -500,24 +565,37 @@ export function DefaultRulesEditor({
                   Default to today’s date
                 </label>
                 {!rule.value_today && (
-                  <label>
-                    Set default to
-                    <input
-                      aria-label={`Rule ${num} default`}
-                      type="date"
-                      value={
-                        typeof rule.value === "string"
-                          ? toISODate(rule.value)
-                          : ""
-                      }
-                      onChange={(e) =>
-                        updateRule(idx, {
-                          value: e.target.value ? toUSDate(e.target.value) : "",
-                          value_today: false,
-                        })
-                      }
-                    />
-                  </label>
+                  <>
+                    <label>
+                      Set default to
+                      <input
+                        aria-label={`Rule ${num} default`}
+                        type="date"
+                        value={
+                          typeof rule.value === "string"
+                            ? toISODate(rule.value, { allowLegacy: true })
+                            : ""
+                        }
+                        onChange={(e) =>
+                          updateRule(idx, {
+                            value: e.target.value ? toUSDate(e.target.value) : "",
+                            value_today: false,
+                          })
+                        }
+                      />
+                    </label>
+                    {typeof rule.value === "string" && (
+                      <LegacyDateHint
+                        raw={rule.value}
+                        onNormalize={(canonical) =>
+                          updateRule(idx, {
+                            value: canonical,
+                            value_today: false,
+                          })
+                        }
+                      />
+                    )}
+                  </>
                 )}
               </>
             ) : targetOpts.length > 0 ? (

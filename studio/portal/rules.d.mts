@@ -98,9 +98,12 @@ export const NO_MATCH_OPERATORS: ReadonlySet<DefaultOperator>;
 export const OPERATOR_LABELS: Readonly<Record<DefaultOperator, string>>;
 
 export function localTodayISO(now?: Date): string;
-export function parseDateKey(value: string): string | null;
-export function toISODate(value: string): string;
-export function toUSDate(value: string): string;
+export interface DateParseOptions {
+  allowLegacy?: boolean;
+}
+export function parseDateKey(value: string, options?: DateParseOptions): string | null;
+export function toISODate(value: string, options?: DateParseOptions): string;
+export function toUSDate(value: string, options?: DateParseOptions): string;
 export function parseDecimal(
   value: string,
   format?: "number" | "currency",
