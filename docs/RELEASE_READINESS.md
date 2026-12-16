@@ -7,7 +7,7 @@
 ## 1. Checkpoint & Branch Isolation
 
 - Created `dev/pre-release-stabilization` and pushed checkpoint commit `e42540b` containing all relevant tracked/untracked source files, tests, fixtures, dependencies, and review documentation while excluding all ignored files (`.local/`, `.cache/`, `outputs/`, `.env*`, databases, keys, setup codes, and local notes).
-- Verified via GitHub API (`repos/samharden/docky/{deployments,environments,hooks}`) that the repository has **0 deployments**, **0 environments**, and **0 webhooks**, and `.github/workflows/test.yml` runs CI tests only (`permissions: contents: read`). Pushing `dev/pre-release-stabilization` cannot deploy or touch production data.
+- Verified via GitHub API (`repos/<owner>/<repo>/{deployments,environments,hooks}`) that the repository has **0 deployments**, **0 environments**, and **0 webhooks**, and `.github/workflows/test.yml` runs CI tests only (`permissions: contents: read`). Pushing `dev/pre-release-stabilization` cannot deploy or touch production data.
 
 ## 2. Original Findings & Resolutions
 

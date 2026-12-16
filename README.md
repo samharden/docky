@@ -68,7 +68,7 @@ Recipients use the original invitation URL. Never give a recipient your owner pa
 
 ## Start locally
 
-Use macOS or another POSIX shell with uv, Node.js 24 and npm. From the Docky2 directory run
+Use macOS or another POSIX shell with uv, Node.js 24 and npm. From the repository root directory run
 
 ```sh
 ./start

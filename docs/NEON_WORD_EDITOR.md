@@ -4,9 +4,9 @@
 
 Implement and test a lightweight word processor as the first step of creating a Word form. An author should be able to write a letter, format it, insert interview fields, test it and send a magic link without leaving Docky. The saved DOCX and the recipient's completed download must reflect the edits.
 
-Use [Sam's screenshot](/Users/samharden/Downloads/Wordprocess.png) as the primary visual reference. A similar [Word mapping screenshot](word-map.png) is in this checkout. The **white page on the left** is the editor. Keep the Docky header, zoom, paper margins, purple field highlights and right-hand Questions panel. The small Word templates dialog can remain a launcher and Quick fill tool. A rich text box in that dialog alone would miss the request.
+Use the [Word mapping screenshot](word-map.png) in this checkout as a visual reference. The **white page on the left** is the editor. Keep the Docky header, zoom, paper margins, purple field highlights and right-hand Questions panel. The small Word templates dialog can remain a launcher and Quick fill tool. A rich text box in that dialog alone would miss the request.
 
-Work from the current files in `/Users/samharden/Codexeo/Docky2`. Run `git status -sb` first. The Word implementation and tests include **uncommitted and untracked files**. A clean checkout of the GitHub commit may omit them. Preserve that work. The encryption assignment in `GEMINI.md` is historical. Leave unrelated changes, the running server on port 8123, real libraries, credentials and Keychain alone.
+Work from the current files in the repository root. Run `git status -sb` first. The Word implementation and tests include **uncommitted and untracked files**. A clean checkout of the GitHub commit may omit them. Preserve that work. The encryption assignment in `GEMINI.md` is historical. Leave unrelated changes, the running server on port 8123, real libraries, credentials and Keychain alone.
 
 ## Author experience
 
