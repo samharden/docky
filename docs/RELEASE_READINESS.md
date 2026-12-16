@@ -2,7 +2,7 @@
 
 **Date:** 15 December 2026
 **Development branch:** `dev/pre-release-stabilization` (branched from `main` at `2494130`)
-**Status:** Ready for final independent code review by Codex prior to merge/release authorization. No merge to `main`, GitHub release, or production deployment has been performed.
+**Status:** Merged. `dev/pre-release-stabilization` (head `ea8f362`) is fully contained in `main`; it was fast-forwarded with no merge commit, and `main` has one later docs-only commit (`fb3e5a7`). No GitHub release has been published. This report does not record whether a production deployment has been made.
 
 ## 1. Checkpoint & Branch Isolation
 
