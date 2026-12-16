@@ -1,7 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { strFromU8, strToU8, unzipSync, zipSync } from "fflate";
 import { expect, test } from "./owner";
-import type { Page } from "@playwright/test";
+import type { Browser, Page } from "@playwright/test";
 
 const W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 
@@ -991,4 +994,421 @@ test("Mapper and server block impossible and invalid leap visibility dates while
     },
   });
   expect(complete.status()).toBe(200);
+});
+
+async function withDisposableServer(
+  browser: Browser,
+  port: number,
+  fn: (ctx: {
+    baseUrl: string;
+    page: Page;
+    headers: Record<string, string>;
+    injectLegacyRevision: (projectId: string, rev: number, spec: unknown) => void;
+  }) => Promise<void>,
+) {
+  const persistDir = await mkdtemp(join(tmpdir(), "docky-legacy-repair-"));
+  const keyFile = join(persistDir, "test-keys.json");
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const password = "legacy-repair-test-password-12345";
+  const child = spawn(".venv/bin/python", ["tests/browser_server.py"], {
+    cwd: "..",
+    env: {
+      ...process.env,
+      PYTHONPATH: ".",
+      DOCKY_BROWSER_PORT: String(port),
+      DOCKY_BROWSER_PERSIST_DIR: persistDir,
+      DOCKY_BROWSER_KEY_FILE: keyFile,
+      DOCKY_TEST_PASSWORD: password,
+    },
+    stdio: "ignore",
+  });
+  const deadline = Date.now() + 15000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}/api/auth/status`);
+      if (res.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // waiting for server
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  if (!ready) {
+    child.kill("SIGTERM");
+    await rm(persistDir, { recursive: true, force: true });
+    throw new Error("Disposable legacy-repair server failed to start");
+  }
+
+  const injectLegacyRevision = (
+    projectId: string,
+    rev: number,
+    specObj: unknown,
+  ) => {
+    const py = `
+import json, sqlite3, sys
+from pathlib import Path
+from tests.browser_server import _BrowserTestProvider
+from studio import keystore, storage
+
+home = Path(sys.argv[1])
+key_file = Path(sys.argv[2])
+pid = sys.argv[3]
+rev = int(sys.argv[4])
+spec_json = sys.argv[5]
+
+keystore.set_test_provider(_BrowserTestProvider(key_file))
+con = sqlite3.connect(home / "studio.sqlite")
+con.row_factory = sqlite3.Row
+try:
+    con.execute("PRAGMA foreign_keys=ON")
+    crypto = storage.open_library(con, home=home, hosted_mode=False)
+    enc = crypto.encrypt_json_str(
+        storage.ctx_revision(crypto.library_id, pid, rev, "spec"),
+        spec_json,
+    )
+    con.execute("INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)", (pid, rev, enc))
+    r1_src = con.execute(
+        "SELECT document, source_version FROM revision_sources WHERE project=? AND rev=1",
+        (pid,),
+    ).fetchone()
+    if r1_src is not None:
+        con.execute(
+            "INSERT INTO revision_sources(project,rev,document,source_version,status) VALUES(?,?,?,?,'available')",
+            (pid, rev, r1_src["document"], r1_src["source_version"]),
+        )
+    con.commit()
+finally:
+    con.close()
+`;
+    execFileSync(
+      ".venv/bin/python",
+      ["-c", py, persistDir, keyFile, projectId, String(rev), JSON.stringify(specObj)],
+      { cwd: "..", env: { ...process.env, PYTHONPATH: "." } },
+    );
+  };
+
+  const context = await browser.newContext({ baseURL: baseUrl });
+  const page = await context.newPage();
+  page.setDefaultTimeout(10000);
+  try {
+    const headers = { "X-Docky": "local" };
+    const loginRes = await page.request.post("/api/auth/login", {
+      data: { username: "browser-test", password },
+      headers,
+    });
+    expect(loginRes.status()).toBe(200);
+    await fn({ baseUrl, page, headers, injectLegacyRevision });
+  } finally {
+    await context.close();
+    if (child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+        child.kill("SIGTERM");
+      });
+    }
+    await rm(persistDir, { recursive: true, force: true });
+  }
+}
+
+test("Mapper repairs multiple legacy conditional date comparisons across questions, supports cancel, and saves one revision", async ({
+  browser,
+}) => {
+  await withDisposableServer(browser, 8127, async ({ page, headers, injectLegacyRevision }) => {
+    const docx = makeWordDocx(
+      "<w:p><w:r><w:t>{{ event }} {{ follow_a }} {{ follow_b }}</w:t></w:r></w:p>",
+    );
+    const created = await page.request.post("/api/projects", {
+      headers,
+      multipart: {
+        file: {
+          name: "MultiCond.docx",
+          mimeType: "application/octet-stream",
+          buffer: docx,
+        },
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    const p = await created.json();
+    const api = `/api/projects/${p.id}`;
+    const legacySpec = structuredClone(p.spec);
+    const [qEvent, qA, qB] = legacySpec.questions;
+    qEvent.prompt = "Event date";
+    qEvent.format = "date";
+    qA.prompt = "Question A";
+    qA.default_rules = [
+      { when: qEvent.id, operator: "equals", match: "7/4/2030", value: "Alpha" },
+    ];
+    qB.prompt = "Question B";
+    qB.default_rules = [
+      { when: qEvent.id, operator: "equals", match: "7/5/2030", value: "Beta" },
+    ];
+    injectLegacyRevision(p.id, 2, legacySpec);
+
+    // Generation and sharing are blocked before repair
+    expect(
+      (
+        await page.request.post(api + "/render", {
+          headers,
+          data: {
+            revision: 2,
+            answers: { [qEvent.id]: "2030-07-04", [qA.id]: "Alpha", [qB.id]: "Beta" },
+          },
+        })
+      ).status(),
+    ).toBe(409);
+    expect(
+      (
+        await page.request.post(api + "/links", {
+          headers,
+          data: { revision: 2, hours: 24, public: false },
+        })
+      ).status(),
+    ).toBe(409);
+
+    await page.goto(`/#${p.id}`);
+    const repairs = page.getByRole("region", { name: "Date repairs" });
+    await expect(repairs).toBeVisible();
+    await expect(repairs).toContainText("2 date issues need repair across 2 questions");
+
+    // Fix Question A first; Save revision stays disabled because Question B is still invalid
+    await repairs.getByRole("button", { name: "Fix “Question A”" }).click();
+    await page.getByRole("button", { name: "Update to 07/04/2030" }).click();
+    await expect(
+      page.getByRole("button", { name: "Save revision", exact: true }),
+    ).toBeDisabled();
+    await expect(repairs).toContainText("1 date issue remaining");
+    await expect(repairs).toContainText("1 unsaved question");
+
+    // Navigate directly to Question B while preserving Question A's fix, then test Cancel
+    await repairs.getByRole("button", { name: "Fix “Question B”" }).click();
+    await expect(page.getByLabel("Rule 1 match")).toHaveValue("2030-07-05");
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    // Cancel must discard pending corrections without modifying stored r2
+    await expect(repairs).toContainText("2 date issues need repair across 2 questions");
+    const afterCancel = await (await page.request.get(api, { headers })).json();
+    expect(afterCancel.revision).toBe(2);
+    expect(afterCancel.spec.questions[1].default_rules[0].match).toBe("7/4/2030");
+
+    // Now repair Question A, return to question list keeping edits, then repair Question B and save ONE revision
+    await repairs.getByRole("button", { name: "Fix “Question A”" }).click();
+    await page.getByRole("button", { name: "Update to 07/04/2030" }).click();
+    await repairs.getByRole("button", { name: "All questions (keep edits)" }).click();
+    await expect(repairs).toContainText("1 date issue needs repair across 1 question");
+    await expect(repairs).toContainText("1 unsaved question");
+    await expect(
+      repairs.getByRole("button", { name: "Save revision", exact: true }),
+    ).toBeDisabled();
+
+    await repairs.getByRole("button", { name: "Fix “Question B”" }).click();
+    await page.getByRole("button", { name: "Update to 07/05/2030" }).click();
+    const saveBtn = page.getByRole("button", { name: "Save revision", exact: true });
+    await expect(saveBtn).toBeEnabled();
+    await saveBtn.click();
+
+    // Single new revision r3 created, blockers cleared, historical sources byte-identical
+    await expect(page.getByRole("button", { name: "r3", exact: true })).toBeVisible();
+    await expect(repairs).toHaveCount(0);
+    const repaired = await (await page.request.get(api, { headers })).json();
+    expect(repaired.revision).toBe(3);
+    expect(repaired.blockers).toEqual([]);
+    expect(repaired.spec.questions[1].default_rules[0].match).toBe("07/04/2030");
+    expect(repaired.spec.questions[2].default_rules[0].match).toBe("07/05/2030");
+    for (const rev of [1, 2, 3]) {
+      const src = await (
+        await page.request.get(`${api}/pdf/source?revision=${rev}`, { headers })
+      ).body();
+      expect(Buffer.compare(src, docx)).toBe(0);
+    }
+    expect(
+      (
+        await page.request.post(api + "/render", {
+          headers,
+          data: {
+            revision: 3,
+            answers: { [qEvent.id]: "2030-07-04", [qA.id]: "Alpha", [qB.id]: "Beta" },
+          },
+        })
+      ).status(),
+    ).toBe(200);
+  });
+});
+
+test("Mapper normalizes unambiguous mixed legacy dates in one step while requiring manual repair of impossible dates", async ({
+  browser,
+}) => {
+  await withDisposableServer(browser, 8128, async ({ page, headers, injectLegacyRevision }) => {
+    const docx = makeWordDocx(
+      "<w:p><w:r><w:t>{{ start_date }} {{ end_date }} {{ note_a }} {{ note_b }}</w:t></w:r></w:p>",
+    );
+    const created = await page.request.post("/api/projects", {
+      headers,
+      multipart: {
+        file: {
+          name: "MixedLegacy.docx",
+          mimeType: "application/octet-stream",
+          buffer: docx,
+        },
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    const p = await created.json();
+    const api = `/api/projects/${p.id}`;
+    const legacySpec = structuredClone(p.spec);
+    const [qStart, qEnd, qNoteA, qNoteB] = legacySpec.questions;
+    qStart.prompt = "Start date";
+    qStart.format = "date";
+    qStart.default = "7/4/2030";
+    qEnd.prompt = "End date";
+    qEnd.format = "date";
+    qEnd.default = "7/5/2030";
+    qEnd.default_rules = [
+      { when: qStart.id, operator: "answered", match: "", value: "7/6/2030" },
+    ];
+    qNoteA.prompt = "Note A";
+    qNoteA.default_rules = [
+      { when: qStart.id, operator: "equals", match: "7/4/2030", value: "Match A" },
+    ];
+    qNoteB.prompt = "Note B";
+    qNoteB.when = qEnd.id;
+    qNoteB.operator = "not_equals";
+    qNoteB.match = "2030-02-30";
+    injectLegacyRevision(p.id, 2, legacySpec);
+
+    await page.goto(`/#${p.id}`);
+    const repairs = page.getByRole("region", { name: "Date repairs" });
+    await expect(repairs).toBeVisible();
+    await expect(repairs).toContainText("4 legacy dates can be normalized");
+    await expect(repairs).toContainText("1 impossible date requires manual correction");
+
+    // Normalize all valid legacy dates in one step; impossible date stays untouched & Save remains disabled
+    await repairs.getByRole("button", { name: "Normalize all legacy dates (4)" }).click();
+    await expect(repairs).toContainText("1 date issue needs repair across 1 question");
+    await expect(repairs).toContainText("1 impossible date requires manual correction");
+    await expect(
+      repairs.getByRole("button", { name: "Save revision", exact: true }),
+    ).toBeDisabled();
+
+    // Server still blocks generation & sharing while impossible date is unrepaired
+    expect(
+      (
+        await page.request.post(api + "/links", {
+          headers,
+          data: { revision: 2, hours: 24, public: false },
+        })
+      ).status(),
+    ).toBe(409);
+
+    // Manually repair the impossible date on Note B; Save revision enables and commits all 5 repairs in ONE revision
+    await repairs.getByRole("button", { name: "Fix “Note B”" }).click();
+    const matchInput = page.getByLabel("Compare with");
+    await expect(matchInput).toHaveValue("2030-02-30");
+    await matchInput.fill("07/07/2030");
+    const saveBtn = page.getByRole("button", { name: "Save revision", exact: true });
+    await expect(saveBtn).toBeEnabled();
+    await saveBtn.click();
+
+    await expect(page.getByRole("button", { name: "r3", exact: true })).toBeVisible();
+    const repaired = await (await page.request.get(api, { headers })).json();
+    expect(repaired.revision).toBe(3);
+    expect(repaired.blockers).toEqual([]);
+    expect(repaired.spec.questions[0].default).toBe("07/04/2030");
+    expect(repaired.spec.questions[1].default).toBe("07/05/2030");
+    expect(repaired.spec.questions[1].default_rules[0].value).toBe("07/06/2030");
+    expect(repaired.spec.questions[2].default_rules[0].match).toBe("07/04/2030");
+    expect(repaired.spec.questions[3].match).toBe("07/07/2030");
+    for (const rev of [1, 2, 3]) {
+      const src = await (
+        await page.request.get(`${api}/pdf/source?revision=${rev}`, { headers })
+      ).body();
+      expect(Buffer.compare(src, docx)).toBe(0);
+    }
+  });
+});
+
+test("PDF interview repairs multiple legacy date defaults and rules in one revision while preserving existing submissions", async ({
+  browser,
+}) => {
+  await withDisposableServer(browser, 8129, async ({ page, headers, injectLegacyRevision }) => {
+    const pdfBytes = await readFile("../fixtures/fruits.pdf");
+    const created = await page.request.post("/api/projects", {
+      headers,
+      multipart: {
+        file: {
+          name: "fruits-legacy.pdf",
+          mimeType: "application/pdf",
+          buffer: pdfBytes,
+        },
+      },
+    });
+    expect(created.ok()).toBeTruthy();
+    const p = await created.json();
+    const api = `/api/projects/${p.id}`;
+
+    // Create a real r1 submission before injecting legacy r2
+    const linkRes = await page.request.post(api + "/links", {
+      headers,
+      data: { revision: 1, hours: 24, public: false },
+    });
+    expect(linkRes.ok()).toBeTruthy();
+    const token = (await linkRes.json()).url.split("#")[1];
+    const subRes = await page.request.post("/fill/submit", {
+      headers: { ...headers, "X-Invitation": token },
+      data: {
+        answers: {
+          [p.spec.questions[0].id]: "Apple",
+          [p.spec.questions[1].id]: "Banana",
+          [p.spec.questions[2].id]: "Cherry",
+        },
+        submitter: "Morgan Client",
+      },
+    });
+    expect(subRes.status(), await subRes.text()).toBe(200);
+
+    // Inject legacy r2 with multiple fixed defaults and conditional default results/comparisons
+    const legacySpec = structuredClone(p.spec);
+    const [q0, q1, q2] = legacySpec.questions;
+    q0.format = "date";
+    q1.format = "date";
+    q2.format = "date";
+    q0.default = "7/4/2030";
+    q1.default = "7/5/2030";
+    q2.default_rules = [
+      { when: q0.id, operator: "equals", match: "7/4/2030", value: "7/6/2030" },
+    ];
+    injectLegacyRevision(p.id, 2, legacySpec);
+
+    await page.goto(`/#${p.id}`);
+    const repairs = page.getByRole("region", { name: "Date repairs" });
+    await expect(repairs).toBeVisible();
+    await expect(repairs).toContainText("4 date issues need repair across 3 questions");
+
+    // Normalize all 4 unambiguous legacy dates and commit as single revision r3
+    await repairs.getByRole("button", { name: "Normalize all legacy dates (4)" }).click();
+    await expect(repairs).toContainText("All date issues resolved");
+    await repairs.getByRole("button", { name: "Save revision", exact: true }).click();
+    await expect(page.getByRole("button", { name: "r3", exact: true })).toBeVisible();
+
+    const repaired = await (await page.request.get(api, { headers })).json();
+    expect(repaired.revision).toBe(3);
+    expect(repaired.blockers).toEqual([]);
+    expect(repaired.spec.questions[0].default).toBe("07/04/2030");
+    expect(repaired.spec.questions[1].default).toBe("07/05/2030");
+    expect(repaired.spec.questions[2].default_rules[0].match).toBe("07/04/2030");
+    expect(repaired.spec.questions[2].default_rules[0].value).toBe("07/06/2030");
+
+    // Original PDF bytes and prior r1 submission remain intact and pinned to r1
+    const src = await (await page.request.get(api + "/pdf/source", { headers })).body();
+    expect(Buffer.compare(src, pdfBytes)).toBe(0);
+    const subs = await (await page.request.get("/api/submissions", { headers })).json();
+    const mine = subs.filter((s: { interview: string }) => s.interview === p.id);
+    expect(mine).toHaveLength(1);
+    expect(mine[0].rev).toBe(1);
+    const subDetail = await (
+      await page.request.get(`/api/submissions/${mine[0].id}`, { headers })
+    ).json();
+    expect(subDetail.answers[q0.id]).toBe("Apple");
+  });
 });

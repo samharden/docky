@@ -119,7 +119,20 @@ export function ruleOperatorsFor(
   parent: Pick<RuleQuestion, "type" | "format"> | undefined,
 ): { value: DefaultOperator; label: string }[];
 export function compile(questions: readonly RuleQuestion[]): Plan;
+export interface DateIssue {
+  questionId: string;
+  questionPrompt: string;
+  location: "default" | "visibility" | "rule_match" | "rule_value";
+  ruleIndex?: number;
+  raw: string;
+  normalized: string | null;
+}
+
 export function validateRules(questions: readonly RuleQuestion[]): string | null;
+export function findDateIssues(questions: readonly RuleQuestion[]): DateIssue[];
+export function normalizeLegacyDates<T extends RuleQuestion>(
+  questions: readonly T[],
+): { questions: T[]; count: number };
 export function visibilityMatches(
   question: Readonly<RuleQuestion>,
   parent: Readonly<RuleQuestion>,

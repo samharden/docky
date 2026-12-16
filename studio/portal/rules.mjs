@@ -407,6 +407,197 @@ export function validateRules(questions) {
   return null;
 }
 
+export function findDateIssues(questions) {
+  if (!Array.isArray(questions)) return [];
+  const byId = new Map();
+  for (const q of questions) {
+    if (q && typeof q.id === "string" && q.id) {
+      byId.set(q.id, q);
+    }
+  }
+  const issues = [];
+  const pushIssue = (q, location, raw, ruleIndex) => {
+    const legacyIso = parseDateKey(raw, { allowLegacy: true });
+    issues.push({
+      questionId: q.id,
+      questionPrompt: typeof q.prompt === "string" && q.prompt ? q.prompt : q.id,
+      location,
+      ...(ruleIndex !== undefined ? { ruleIndex } : {}),
+      raw,
+      normalized: legacyIso ? toUSDate(legacyIso) : null,
+    });
+  };
+
+  for (const q of questions) {
+    if (!q || typeof q.id !== "string" || !q.id) continue;
+    const fmt = q.format ?? "text";
+    if (
+      q.type === "text" &&
+      fmt === "date" &&
+      !q.default_today &&
+      typeof q.default === "string"
+    ) {
+      const raw = q.default.trim();
+      if (raw && !parseDateKey(raw)) {
+        pushIssue(q, "default", raw);
+      }
+    }
+    if (
+      q.when &&
+      byId.has(q.when) &&
+      (q.operator === "equals" || q.operator === "not_equals")
+    ) {
+      const parent = byId.get(q.when);
+      if (parent.type === "text" && (parent.format ?? "text") === "date") {
+        const raw = typeof q.match === "string" ? q.match.trim() : "";
+        if (raw && !parseDateKey(raw)) {
+          pushIssue(q, "visibility", raw);
+        }
+      }
+    }
+    const rules = Array.isArray(q.default_rules) ? q.default_rules : [];
+    for (let idx = 0; idx < rules.length; idx++) {
+      const rule = rules[idx];
+      if (!rule) continue;
+      const parent = byId.get(rule.when);
+      if (
+        parent &&
+        parent.type === "text" &&
+        (parent.format ?? "text") === "date" &&
+        !NO_MATCH_OPERATORS.has(rule.operator)
+      ) {
+        const raw = typeof rule.match === "string" ? rule.match.trim() : "";
+        if (raw && !parseDateKey(raw)) {
+          pushIssue(q, "rule_match", raw, idx);
+        }
+      }
+      if (
+        q.type === "text" &&
+        fmt === "date" &&
+        !rule.value_today &&
+        typeof rule.value === "string"
+      ) {
+        const raw = rule.value.trim();
+        if (raw && !parseDateKey(raw)) {
+          pushIssue(q, "rule_value", raw, idx);
+        }
+      }
+    }
+  }
+  return issues;
+}
+
+export function normalizeLegacyDates(questions) {
+  if (!Array.isArray(questions)) return { questions: [], count: 0 };
+  const byId = new Map();
+  for (const q of questions) {
+    if (q && typeof q.id === "string" && q.id) {
+      byId.set(q.id, q);
+    }
+  }
+  let count = 0;
+  const normalizeOne = (raw) => {
+    if (typeof raw !== "string") return raw;
+    const trimmed = raw.trim();
+    if (!trimmed || parseDateKey(trimmed)) return raw;
+    const legacyIso = parseDateKey(trimmed, { allowLegacy: true });
+    if (!legacyIso) return raw;
+    count += 1;
+    return toUSDate(legacyIso);
+  };
+
+  const nextQuestions = questions.map((q) => {
+    if (!q || typeof q.id !== "string" || !q.id) return q;
+    const fmt = q.format ?? "text";
+    let changed = false;
+    let nextDefault = q.default;
+    let nextMatch = q.match;
+    let nextRules = q.default_rules;
+
+    if (
+      q.type === "text" &&
+      fmt === "date" &&
+      !q.default_today &&
+      typeof q.default === "string"
+    ) {
+      const updated = normalizeOne(q.default);
+      if (updated !== q.default) {
+        nextDefault = updated;
+        changed = true;
+      }
+    }
+    if (
+      q.when &&
+      byId.has(q.when) &&
+      (q.operator === "equals" || q.operator === "not_equals")
+    ) {
+      const parent = byId.get(q.when);
+      if (
+        parent.type === "text" &&
+        (parent.format ?? "text") === "date" &&
+        typeof q.match === "string"
+      ) {
+        const updated = normalizeOne(q.match);
+        if (updated !== q.match) {
+          nextMatch = updated;
+          changed = true;
+        }
+      }
+    }
+    if (Array.isArray(q.default_rules) && q.default_rules.length > 0) {
+      let rulesChanged = false;
+      const mappedRules = q.default_rules.map((rule) => {
+        if (!rule) return rule;
+        let ruleMatch = rule.match;
+        let ruleValue = rule.value;
+        let thisChanged = false;
+        const parent = byId.get(rule.when);
+        if (
+          parent &&
+          parent.type === "text" &&
+          (parent.format ?? "text") === "date" &&
+          !NO_MATCH_OPERATORS.has(rule.operator) &&
+          typeof rule.match === "string"
+        ) {
+          const updated = normalizeOne(rule.match);
+          if (updated !== rule.match) {
+            ruleMatch = updated;
+            thisChanged = true;
+          }
+        }
+        if (
+          q.type === "text" &&
+          fmt === "date" &&
+          !rule.value_today &&
+          typeof rule.value === "string"
+        ) {
+          const updated = normalizeOne(rule.value);
+          if (updated !== rule.value) {
+            ruleValue = updated;
+            thisChanged = true;
+          }
+        }
+        if (!thisChanged) return rule;
+        rulesChanged = true;
+        return { ...rule, match: ruleMatch, value: ruleValue };
+      });
+      if (rulesChanged) {
+        nextRules = mappedRules;
+        changed = true;
+      }
+    }
+    if (!changed) return q;
+    return {
+      ...q,
+      default: nextDefault,
+      match: nextMatch,
+      ...(nextRules !== undefined ? { default_rules: nextRules } : {}),
+    };
+  });
+
+  return { questions: nextQuestions, count };
+}
+
 export function visibilityMatches(question, parent, answers) {
   const val = answers[parent.id];
   if (parent.type === "check") {

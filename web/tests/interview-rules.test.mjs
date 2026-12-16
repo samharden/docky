@@ -10,8 +10,10 @@ import {
   applyTextTransform,
   compile,
   edit,
+  findDateIssues,
   initialize,
   localTodayISO,
+  normalizeLegacyDates,
   parseDateKey,
   parseDecimal,
   toISODate,
@@ -591,4 +593,77 @@ test("legacy unpadded dates are rejected for new authoring but interpreted consi
   assert.equal(st.answers.q2, "2030-07-04");
   assert.equal(st.review.q0, "07/04/2030");
   assert.equal(st.review.q2, "07/04/2030");
+});
+
+test("findDateIssues and normalizeLegacyDates cover multiple questions, all locations, and never guess impossible dates", () => {
+  const mixed = [
+    { id: "q0", prompt: "Start date", type: "text", format: "date", default: "7/4/2030" },
+    {
+      id: "q1",
+      prompt: "End date",
+      type: "text",
+      format: "date",
+      default: "2030-7-5",
+      default_rules: [
+        { when: "q0", operator: "equals", match: "7/4/2030", value: "7/6/2030" },
+      ],
+    },
+    {
+      id: "q2",
+      prompt: "Follow up A",
+      type: "text",
+      when: "q0",
+      operator: "equals",
+      match: "7/4/2030",
+      default_rules: [
+        { when: "q1", operator: "after", match: "7/5/2030", value: "Late" },
+      ],
+    },
+    {
+      id: "q3",
+      prompt: "Follow up B",
+      type: "text",
+      when: "q0",
+      operator: "not_equals",
+      match: "2030-02-30",
+      default_rules: [
+        { when: "q1", operator: "before", match: "2/29/2029", value: "Bad leap" },
+      ],
+    },
+  ];
+
+  const issues = findDateIssues(mixed);
+  assert.equal(issues.length, 8);
+  assert.equal(issues.filter((i) => i.normalized !== null).length, 6);
+  assert.equal(issues.filter((i) => i.normalized === null).length, 2);
+
+  const { questions: normalized, count } = normalizeLegacyDates(mixed);
+  assert.equal(count, 6);
+  // Original input array must remain unmutated
+  assert.equal(mixed[0].default, "7/4/2030");
+  // All 6 valid unpadded dates are normalized to canonical MM/DD/YYYY
+  assert.equal(normalized[0].default, "07/04/2030");
+  assert.equal(normalized[1].default, "07/05/2030");
+  assert.equal(normalized[1].default_rules[0].match, "07/04/2030");
+  assert.equal(normalized[1].default_rules[0].value, "07/06/2030");
+  assert.equal(normalized[2].match, "07/04/2030");
+  assert.equal(normalized[2].default_rules[0].match, "07/05/2030");
+  // Both genuinely impossible dates remain untouched (never guessed)
+  assert.equal(normalized[3].match, "2030-02-30");
+  assert.equal(normalized[3].default_rules[0].match, "2/29/2029");
+
+  const remaining = findDateIssues(normalized);
+  assert.equal(remaining.length, 2);
+  assert.deepEqual(
+    remaining.map((i) => i.raw),
+    ["2030-02-30", "2/29/2029"],
+  );
+  // validateRules still rejects the spec until impossible dates are manually fixed
+  assert.ok(validateRules(normalized));
+
+  // Once impossible dates are manually repaired, spec validates cleanly with zero issues
+  normalized[3].match = "07/07/2030";
+  normalized[3].default_rules[0].match = "02/28/2029";
+  assert.equal(findDateIssues(normalized).length, 0);
+  assert.equal(validateRules(normalized), null);
 });

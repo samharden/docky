@@ -1404,7 +1404,7 @@ def test_legacy_v4_word_upgrade_keeps_unpadded_default_dates_readable_sqlite(
 
 
 @pytest.mark.parametrize(
-    "case", ["visibility", "comparison", "fixed", "result"]
+    "case", ["visibility", "comparison", "fixed", "result", "multi_mixed"]
 )
 def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(case):
     import os
@@ -1443,7 +1443,13 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
                 wcon, hosted_mode=True, provider=iso_provider
             )
             lib = crypto.library_id
-            source = _make_simple_docx("{{ event }} and {{ follow_up }}")
+            source = (
+                _make_simple_docx(
+                    "{{ start_date }} {{ end_date }} {{ note_a }} {{ note_b }}"
+                )
+                if case == "multi_mixed"
+                else _make_simple_docx("{{ event }} and {{ follow_up }}")
+            )
             info = word.inspect(source)
             r1_spec = propose(info)
             spec = propose(info)
@@ -1462,6 +1468,27 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
                 ]
             elif case == "fixed":
                 first.default = "7/4/2030"
+            elif case == "multi_mixed":
+                third, fourth = spec.questions[2:4]
+                second.format = "date"
+                first.default = "7/4/2030"
+                second.default = "7/5/2030"
+                second.default_rules = [
+                    DefaultRule(when=first.id, operator="answered", value="7/6/2030")
+                ]
+                third.default_rules = [
+                    DefaultRule(
+                        when=first.id, operator="equals", match="7/4/2030", value="Match A"
+                    )
+                ]
+                fourth.when = second.id
+                fourth.operator = "not_equals"
+                fourth.match = "2030-02-30"
+                fourth.default_rules = [
+                    DefaultRule(
+                        when=second.id, operator="equals", match="7/5/2030", value="Match B"
+                    )
+                ]
             else:
                 second.format = "date"
                 second.default_rules = [
@@ -1487,7 +1514,7 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
                         storage.ctx_project(lib, pid, "source"), source
                     ),
                     0,
-                    2,
+                    len(info["fields"]),
                     0,
                 ),
             )
@@ -1575,3 +1602,202 @@ def test_legacy_v4_word_upgrade_preserves_readable_repairable_document_postgres(
     finally:
         with psycopg.connect(dsn, autocommit=True) as admin:
             admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+
+def test_multi_question_legacy_date_repair_preserves_sources_and_pinned_submissions(
+    client,
+):
+    """Both Word and PDF interviews with multiple mixed legacy dates across questions
+    stay blocked until all repairs are committed together in one revision, while
+    preserving original bytes, historical revisions, submissions, and link pinning."""
+    from studio import storage
+
+    # 1. Word interview with mixed fixed defaults, conditional comparisons, conditional results,
+    #    and a genuinely impossible date across 4 questions
+    source = _make_simple_docx(
+        "{{ start_date }} {{ end_date }} {{ note_a }} {{ note_b }}"
+    )
+    wp = _ok_json(
+        client.post("/api/projects", files={"file": ("multi-legacy.docx", source)})
+    )
+    wurl = "/api/projects/" + wp["id"]
+    wspec = Spec.model_validate(wp["spec"])
+    q0, q1, q2, q3 = wspec.questions[:4]
+    q0.format = "date"
+    q1.format = "date"
+    q0.default = "7/4/2030"
+    q1.default = "7/5/2030"
+    q1.default_rules = [
+        DefaultRule(when=q0.id, operator="answered", value="7/6/2030")
+    ]
+    q2.default_rules = [
+        DefaultRule(when=q0.id, operator="equals", match="7/4/2030", value="Match A")
+    ]
+    q3.when = q1.id
+    q3.operator = "not_equals"
+    q3.match = "2030-02-30"
+    q3.default_rules = [
+        DefaultRule(when=q1.id, operator="equals", match="7/5/2030", value="Match B")
+    ]
+
+    # Persist legacy r2 directly into DB (as stored by pre-refactor API) and link its verified source
+    with api.db() as con:
+        crypto = api.crypto_for(con)
+        enc = crypto.encrypt_json_str(
+            storage.ctx_revision(crypto.library_id, wp["id"], 2, "spec"),
+            wspec.model_dump_json(),
+        )
+        con.execute(
+            "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
+            (wp["id"], 2, enc),
+        )
+        r1_src = con.execute(
+            "SELECT document, source_version FROM revision_sources WHERE project=? AND rev=1",
+            (wp["id"],),
+        ).fetchone()
+        if r1_src is not None:
+            con.execute(
+                "INSERT INTO revision_sources(project,rev,document,source_version,status) VALUES(?,?,?,?,'available')",
+                (wp["id"], 2, r1_src["document"], r1_src["source_version"]),
+            )
+
+    opened = _ok_json(client.get(wurl))
+    assert opened["revision"] == 2
+    assert opened["blockers"]
+    assert client.get(wurl + "/pdf/source").content == source
+    assert client.get(wurl + "/pdf/source?revision=1").content == source
+    assert (
+        client.post(
+            wurl + "/render",
+            json={
+                "revision": 2,
+                "answers": {
+                    q0.id: "2030-07-04",
+                    q1.id: "2030-07-05",
+                    q2.id: "Match A",
+                    q3.id: "Match B",
+                },
+            },
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            wurl + "/links", json={"revision": 2, "hours": 24, "public": False}
+        ).status_code
+        == 409
+    )
+
+    # Partial repair (normalizing only valid legacy dates while leaving impossible 2030-02-30) -> 422
+    partial = opened["spec"]
+    partial["questions"][0]["default"] = "07/04/2030"
+    partial["questions"][1]["default"] = "07/05/2030"
+    partial["questions"][1]["default_rules"][0]["value"] = "07/06/2030"
+    partial["questions"][2]["default_rules"][0]["match"] = "07/04/2030"
+    partial["questions"][3]["default_rules"][0]["match"] = "07/05/2030"
+    assert (
+        client.post(wurl + "/save", json={"revision": 2, "spec": partial}).status_code
+        == 422
+    )
+
+    # Complete repair (fixing the impossible date too) commits all fixes as a single revision r3
+    partial["questions"][3]["match"] = "07/07/2030"
+    repaired = _ok_json(
+        client.post(wurl + "/save", json={"revision": 2, "spec": partial})
+    )
+    assert repaired["revision"] == 3
+    assert not repaired["blockers"]
+    for rev in (1, 2, 3):
+        assert client.get(f"{wurl}/pdf/source?revision={rev}").content == source
+    assert (
+        client.post(
+            wurl + "/render",
+            json={
+                "revision": 3,
+                "answers": {
+                    q0.id: "2030-07-04",
+                    q1.id: "2030-07-05",
+                    q2.id: "Match A",
+                    q3.id: "Match B",
+                },
+            },
+        ).status_code
+        == 200
+    )
+
+    # 2. PDF interview with existing r1 submission & pinned invitation + multiple legacy dates on r2
+    pdf_bytes = Path("fixtures/fruits.pdf").read_bytes()
+    pp = _ok_json(
+        client.post("/api/projects", files={"file": ("fruits-multi.pdf", pdf_bytes)})
+    )
+    purl = "/api/projects/" + pp["id"]
+    link_res = _ok_json(
+        client.post(purl + "/links", json={"revision": 1, "hours": 24, "public": False})
+    )
+    token = link_res["url"].split("#", 1)[1]
+    sub_res = client.post(
+        "/fill/submit",
+        headers={"X-Invitation": token},
+        json={
+            "answers": {
+                pp["spec"]["questions"][0]["id"]: "Apple",
+                pp["spec"]["questions"][1]["id"]: "Banana",
+                pp["spec"]["questions"][2]["id"]: "Cherry",
+            },
+            "submitter": "Pat Reviewer",
+        },
+    )
+    assert sub_res.status_code == 200 and sub_res.content.startswith(b"%PDF-")
+
+    pspec = Spec.model_validate(pp["spec"])
+    pq0, pq1, pq2 = pspec.questions[:3]
+    pq0.format = "date"
+    pq1.format = "date"
+    pq0.default = "7/4/2030"
+    pq1.default = "7/5/2030"
+    pq2.default_rules = [
+        DefaultRule(when=pq0.id, operator="equals", match="7/4/2030", value="Pinned"),
+        DefaultRule(when=pq1.id, operator="equals", match="7/5/2030", value="Second"),
+    ]
+    with api.db() as con:
+        crypto = api.crypto_for(con)
+        enc = crypto.encrypt_json_str(
+            storage.ctx_revision(crypto.library_id, pp["id"], 2, "spec"),
+            pspec.model_dump_json(),
+        )
+        con.execute(
+            "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
+            (pp["id"], 2, enc),
+        )
+
+    p_open = _ok_json(client.get(purl))
+    assert p_open["revision"] == 2
+    assert p_open["blockers"]
+    assert (
+        client.post(
+            purl + "/links", json={"revision": 2, "hours": 24, "public": False}
+        ).status_code
+        == 409
+    )
+
+    p_fixed = p_open["spec"]
+    p_fixed["questions"][0]["default"] = "07/04/2030"
+    p_fixed["questions"][1]["default"] = "07/05/2030"
+    p_fixed["questions"][2]["default_rules"][0]["match"] = "07/04/2030"
+    p_fixed["questions"][2]["default_rules"][1]["match"] = "07/05/2030"
+    p_rep = _ok_json(
+        client.post(purl + "/save", json={"revision": 2, "spec": p_fixed})
+    )
+    assert p_rep["revision"] == 3
+    assert not p_rep["blockers"]
+    assert client.get(purl + "/pdf/source").content == pdf_bytes
+    # Existing r1 submission stays pinned to r1 with its original answers and PDF intact
+    subs = _ok_json(client.get("/api/submissions"))
+    mine = [s for s in subs if s["interview"] == pp["id"]]
+    assert len(mine) == 1
+    assert mine[0]["rev"] == 1
+    detail = _ok_json(client.get("/api/submissions/" + mine[0]["id"]))
+    assert detail["answers"][pq0.id] == "Apple"
+    assert (
+        client.get(purl + "/links/" + mine[0]["id"] + "/pdf").status_code == 200
+    )

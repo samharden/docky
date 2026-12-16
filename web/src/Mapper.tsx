@@ -18,9 +18,14 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import {
+  findDateIssues,
   locations,
+  normalizeLegacyDates,
+  parseDateKey,
+  toUSDate,
   validateRules,
   visibilityOperatorsFor,
+  type DateIssue,
   type Field,
   type Project,
   type Question,
@@ -313,11 +318,15 @@ export function Mapper({
   const organizer = useOrganizer(p);
   const [smart, setSmart] = useState(false);
   const [addingChoice, setAddingChoice] = useState(false);
+  const [pendingDraft, setPendingDraft] = useState<Spec | null>(null);
   const [draft, setDraft] = useState(spec);
   const [customMode, setCustomMode] = useState(false);
   const [customText, setCustomText] = useState("");
   const [search, setSearch] = useState("");
   const [focus, setFocus] = useState("");
+  useEffect(() => {
+    setPendingDraft(null);
+  }, [p.id, p.revision]);
   useEffect(() => {
     setSearch("");
     requestAnimationFrame(() =>
@@ -326,45 +335,179 @@ export function Mapper({
         ?.scrollIntoView({ block: "nearest" }),
     );
   }, [selected]);
+  useEffect(() => {
+    if (!editing || focus) return;
+    const targetQ = draft.questions.find((item) => item.id === selected);
+    const isCustom = !!targetQ?.options?.length;
+    setCustomMode(isCustom);
+    setCustomText(isCustom ? (targetQ?.options ?? []).join("\n") : "");
+    // Only resync custom-options editor when switching selected question while editing
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editing, selected, focus]);
   const [reviewOnly, setReviewOnly] = useState(false);
-  const pending = spec.questions.filter((q) => q.review);
+  const workingSpec = pendingDraft ?? spec;
+  const storedDateIssues = findDateIssues(spec.questions);
+  const storedNormalizableCount = storedDateIssues.filter(
+    (issue) => issue.normalized !== null,
+  ).length;
+  const countModifiedQuestions = (candidate: Spec) => {
+    const origById = new Map(spec.questions.map((item) => [item.id, item]));
+    let modified = 0;
+    for (const item of candidate.questions) {
+      const orig = origById.get(item.id);
+      if (!orig || JSON.stringify(orig) !== JSON.stringify(item)) {
+        modified += 1;
+      }
+    }
+    return modified;
+  };
+  const distinctIssueQuestions = (issues: DateIssue[]) => {
+    const seen = new Map<string, { id: string; prompt: string; count: number; hasImpossible: boolean }>();
+    for (const issue of issues) {
+      const existing = seen.get(issue.questionId);
+      if (existing) {
+        existing.count += 1;
+        if (issue.normalized === null) existing.hasImpossible = true;
+      } else {
+        seen.set(issue.questionId, {
+          id: issue.questionId,
+          prompt: issue.questionPrompt,
+          count: 1,
+          hasImpossible: issue.normalized === null,
+        });
+      }
+    }
+    return Array.from(seen.values());
+  };
+  const pending = workingSpec.questions.filter((q) => q.review);
   const filtered = (
-    reviewOnly && pending.length ? pending : spec.questions
+    reviewOnly && pending.length ? pending : workingSpec.questions
   ).filter((q) =>
     [q.prompt, q.group, ...fields(q.id).map((f) => f.name)]
       .join(" ")
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
-  const current = spec.questions.find((q) => q.id === selected);
-  const idx = spec.questions.findIndex((q) => q.id === selected);
+  const current = workingSpec.questions.find((q) => q.id === selected);
+  const idx = workingSpec.questions.findIndex((q) => q.id === selected);
   const unbound = p.fields.filter(
     (f) =>
-      !spec.bindings[f.id].question || spec.bindings[f.id].question === "prior",
+      !workingSpec.bindings[f.id].question ||
+      workingSpec.bindings[f.id].question === "prior",
   );
   function move(n: number) {
-    const next = structuredClone(spec);
+    const next = structuredClone(workingSpec);
     next.questions.splice(idx + n, 0, ...next.questions.splice(idx, 1));
     save(next);
   }
-  function edit(field?: Field) {
-    const cloned = structuredClone(spec);
-    const targetQ = cloned.questions.find((q) => q.id === selected);
+  function flushCustomInto(candidate: Spec, qId: string) {
+    if (focus || !customMode) return;
+    const target = candidate.questions.find((item) => item.id === qId);
+    if (!target) return;
+    target.preset = "";
+    target.options = parseCustomOptions(customText);
+    if (
+      typeof target.default === "string" &&
+      target.default &&
+      !target.options.includes(target.default)
+    ) {
+      target.default = "";
+    }
+    if (target.default_rules?.length) {
+      target.default_rules = target.default_rules.map((r) =>
+        typeof r.value === "string" &&
+        r.value &&
+        !target.options!.includes(r.value)
+          ? { ...r, value: "" }
+          : r,
+      );
+    }
+  }
+  function openQuestionForEdit(qId: string, field?: Field, base?: Spec) {
+    const cloned = structuredClone(base ?? workingSpec);
+    const targetQ = cloned.questions.find((q) => q.id === qId);
     setDraft(cloned);
     setFocus(field?.id ?? "");
     const isCustom = !field && !!targetQ?.options?.length;
     setCustomMode(isCustom);
     setCustomText(isCustom ? (targetQ?.options ?? []).join("\n") : "");
+    if (qId !== selected || field) {
+      select(qId, field);
+    }
     setEditing(true);
     document.querySelector(".panel")?.scrollTo(0, 0);
   }
+  function edit(field?: Field) {
+    openQuestionForEdit(selected, field);
+  }
+  function switchEditingQuestion(targetId: string) {
+    const next = structuredClone(draft);
+    flushCustomInto(next, selected);
+    setDraft(next);
+    setPendingDraft(JSON.stringify(next) === JSON.stringify(spec) ? null : next);
+    setFocus("");
+    const targetQ = next.questions.find((item) => item.id === targetId);
+    const isCustom = !!targetQ?.options?.length;
+    setCustomMode(isCustom);
+    setCustomText(isCustom ? (targetQ?.options ?? []).join("\n") : "");
+    select(targetId);
+    document.querySelector(".panel")?.scrollTo(0, 0);
+  }
+  function keepEditsAndShowList() {
+    const next = structuredClone(draft);
+    flushCustomInto(next, selected);
+    setPendingDraft(JSON.stringify(next) === JSON.stringify(spec) ? null : next);
+    setEditing(false);
+    document.querySelector(".panel")?.scrollTo(0, 0);
+  }
+  function cancelRepairs() {
+    setPendingDraft(null);
+    setDraft(spec);
+    setEditing(false);
+  }
+  function normalizeAllLegacy(source: Spec, inEdit: boolean) {
+    const { questions: nextQuestions, count } = normalizeLegacyDates(
+      source.questions,
+    );
+    if (count === 0) return;
+    const nextSpec: Spec = {
+      ...structuredClone(source),
+      questions: nextQuestions,
+    };
+    setPendingDraft(nextSpec);
+    if (inEdit) {
+      setDraft(nextSpec);
+    }
+  }
+  function commitSpec(candidate: Spec) {
+    const next = structuredClone(candidate);
+    const dests = Object.values(next.bindings).map((b) => b.question);
+    next.questions = next.questions.filter(
+      (t) =>
+        dests.includes(t.id) ||
+        next.questions.some(
+          (b) =>
+            b.when === t.id ||
+            (b.default_rules ?? []).some((r) => r.when === t.id),
+        ) ||
+        (t.type === "choice" && (!!t.preset || (t.options?.length ?? 0) >= 2)),
+    );
+    save(next);
+  }
   if (editing) {
     const q = draft.questions.find((q) => q.id === selected);
-    const update = () => setDraft(structuredClone(draft));
+    const update = () => {
+      const next = structuredClone(draft);
+      setDraft(next);
+      if (pendingDraft !== null || storedDateIssues.length > 0) {
+        setPendingDraft(
+          JSON.stringify(next) === JSON.stringify(spec) ? null : next,
+        );
+      }
+    };
     const shown = focus
       ? p.fields.filter((f) => f.id === focus)
       : fields(selected);
-    const destinations = Object.values(draft.bindings).map((b) => b.question);
     const isMultiline = shown.length > 0 && shown.every((f) => f.rows?.length);
     const standaloneChoice = !!q && !focus && q.type === "choice" && !shown.length;
     const canConfigureChoices =
@@ -396,27 +539,101 @@ export function Mapper({
     const optionsFor = (item: Question) =>
       questionOptions(item, item.id === q?.id ? shown : fields(item.id), presets);
     const rulesError = validateRules(draft.questions);
+    const draftDateIssues = findDateIssues(draft.questions);
+    const draftNormalizableCount = draftDateIssues.filter(
+      (issue) => issue.normalized !== null,
+    ).length;
+    const draftImpossibleCount =
+      draftDateIssues.length - draftNormalizableCount;
+    const otherIssueQuestions = distinctIssueQuestions(draftDateIssues).filter(
+      (item) => item.id !== selected,
+    );
+    const unsavedQuestionCount = countModifiedQuestions(draft);
+    const showRepairBar =
+      storedDateIssues.length > 0 ||
+      pendingDraft !== null ||
+      otherIssueQuestions.length > 0;
+    const allQuestionsComplete = draft.questions.every(
+      (item) =>
+        item.group.trim() &&
+        item.prompt.trim() &&
+        defaultRulesValid(
+          item.default_rules,
+          draft.questions.filter((t) => t.id !== item.id),
+        ),
+    );
     const valid =
       shown.every(
         (f) =>
           draft.bindings[f.id].question || draft.bindings[f.id].reason?.trim(),
       ) &&
       !rulesError &&
+      allQuestionsComplete &&
       (!q ||
-        (q.group.trim() &&
-          q.prompt.trim() &&
-          !customError &&
-          defaultRulesValid(q.default_rules, otherQuestions) &&
+        (!customError &&
           (!standaloneChoice || !!q.preset || parsedCustom.length >= 2)));
     return (
       <>
         <div className="row">
           <h2>{focus ? "Field mapping" : "Edit question"}</h2>
           <div className="grow" />
-          <button className="plain" onClick={() => setEditing(false)}>
+          <button
+            className="plain"
+            aria-label="Close editor"
+            onClick={cancelRepairs}
+          >
             <X />
           </button>
         </div>
+        {showRepairBar && (
+          <div
+            className="notice"
+            role="region"
+            aria-label="Date repairs"
+          >
+            <b>
+              {draftDateIssues.length > 0
+                ? `${draftDateIssues.length} date ${draftDateIssues.length === 1 ? "issue" : "issues"} remaining`
+                : "All date issues resolved"}
+              {unsavedQuestionCount > 0 &&
+                ` · ${unsavedQuestionCount} unsaved ${unsavedQuestionCount === 1 ? "question" : "questions"}`}
+            </b>
+            <div>
+              {draftDateIssues.length > 0 ? (
+                <>
+                  {draftNormalizableCount > 0 &&
+                    `${draftNormalizableCount} legacy ${draftNormalizableCount === 1 ? "date" : "dates"} can be normalized. `}
+                  {draftImpossibleCount > 0 &&
+                    `${draftImpossibleCount} impossible ${draftImpossibleCount === 1 ? "date requires" : "dates require"} manual correction.`}
+                </>
+              ) : (
+                "Save revision to commit all corrections together, or cancel to discard."
+              )}
+            </div>
+            <div className="row wrap">
+              {storedNormalizableCount > 0 && draftNormalizableCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => normalizeAllLegacy(draft, true)}
+                >
+                  Normalize all legacy dates ({draftNormalizableCount})
+                </button>
+              )}
+              {otherIssueQuestions.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  onClick={() => switchEditingQuestion(item.id)}
+                >
+                  Fix “{item.prompt}”
+                </button>
+              ))}
+              <button type="button" onClick={keepEditsAndShowList}>
+                All questions (keep edits)
+              </button>
+            </div>
+          </div>
+        )}
         {q && !focus && (
           <>
             <label>
@@ -726,8 +943,7 @@ export function Mapper({
                       <input
                         maxLength={200}
                         placeholder={
-                          spec.questions.find((t) => t.id === q.when)
-                            ?.format === "date"
+                          whenQuestion?.format === "date"
                             ? "YYYY-MM-DD"
                             : "Answer to match"
                         }
@@ -740,6 +956,37 @@ export function Mapper({
                     )}
                   </label>
                 )}
+                {whenQuestion?.format === "date" &&
+                  (q.operator === "equals" || q.operator === "not_equals") &&
+                  (() => {
+                    const raw = (q.match ?? "").trim();
+                    if (!raw || parseDateKey(raw)) return null;
+                    const legacyIso = parseDateKey(raw, { allowLegacy: true });
+                    if (legacyIso && storedNormalizableCount > 0) {
+                      const canonical = toUSDate(legacyIso);
+                      return (
+                        <small className="warn" role="status">
+                          Legacy date “{raw}” —{" "}
+                          <button
+                            type="button"
+                            className="link"
+                            onClick={() => {
+                              q.match = canonical;
+                              update();
+                            }}
+                          >
+                            Update to {canonical}
+                          </button>
+                        </small>
+                      );
+                    }
+                    return (
+                      <small className="warn" role="status">
+                        Invalid date “{raw}” — enter a valid date (MM/DD/YYYY or
+                        YYYY-MM-DD).
+                      </small>
+                    );
+                  })()}
               </>
             )}
           </>
@@ -863,46 +1110,18 @@ export function Mapper({
             </button>
           )}
           <div className="grow" />
-          <button onClick={() => setEditing(false)}>Cancel</button>
+          <button onClick={cancelRepairs}>Cancel</button>
           <button
             className="primary"
             disabled={!valid}
             onClick={() => {
-              if (q && !focus) {
-                q.review = false;
-                if (customMode) {
-                  q.preset = "";
-                  q.options = parseCustomOptions(customText);
-                  if (
-                    typeof q.default === "string" &&
-                    q.default &&
-                    !q.options.includes(q.default)
-                  ) {
-                    q.default = "";
-                  }
-                  if (q.default_rules?.length) {
-                    q.default_rules = q.default_rules.map((r) =>
-                      typeof r.value === "string" &&
-                      r.value &&
-                      !q.options!.includes(r.value)
-                        ? { ...r, value: "" }
-                        : r,
-                    );
-                  }
-                }
+              const next = structuredClone(draft);
+              const cur = next.questions.find((item) => item.id === selected);
+              if (cur && !focus) {
+                cur.review = false;
+                flushCustomInto(next, cur.id);
               }
-              draft.questions = draft.questions.filter(
-                (t) =>
-                  destinations.includes(t.id) ||
-                  draft.questions.some(
-                    (b) =>
-                      b.when === t.id ||
-                      (b.default_rules ?? []).some((r) => r.when === t.id),
-                  ) ||
-                  (t.type === "choice" &&
-                    (!!t.preset || (t.options?.length ?? 0) >= 2)),
-              );
-              save(draft);
+              commitSpec(next);
             }}
           >
             Save revision
@@ -1032,6 +1251,90 @@ export function Mapper({
             : "Review flagged questions"} · {pending.length}
         </button>
       )}
+      {(() => {
+        const listIssues = findDateIssues(workingSpec.questions);
+        if (listIssues.length === 0 && pendingDraft === null) return null;
+        const listNormalizable = listIssues.filter(
+          (issue) => issue.normalized !== null,
+        ).length;
+        const listImpossible = listIssues.length - listNormalizable;
+        const affectedQuestions = distinctIssueQuestions(listIssues);
+        const modifiedCount = pendingDraft
+          ? countModifiedQuestions(pendingDraft)
+          : 0;
+        const pendingRulesError = pendingDraft
+          ? validateRules(pendingDraft.questions)
+          : null;
+        const canSavePending =
+          pendingDraft !== null &&
+          !pendingRulesError &&
+          pendingDraft.questions.every(
+            (item) =>
+              item.group.trim() &&
+              item.prompt.trim() &&
+              defaultRulesValid(
+                item.default_rules,
+                pendingDraft.questions.filter((t) => t.id !== item.id),
+              ),
+          );
+        return (
+          <div className="notice" role="region" aria-label="Date repairs">
+            <b>
+              {listIssues.length > 0
+                ? `${listIssues.length} date ${listIssues.length === 1 ? "issue needs" : "issues need"} repair across ${affectedQuestions.length} ${affectedQuestions.length === 1 ? "question" : "questions"}`
+                : "All date issues resolved"}
+              {modifiedCount > 0 &&
+                ` · ${modifiedCount} unsaved ${modifiedCount === 1 ? "question" : "questions"}`}
+            </b>
+            <div>
+              {listIssues.length > 0 ? (
+                <>
+                  {listNormalizable > 0 &&
+                    `${listNormalizable} legacy ${listNormalizable === 1 ? "date" : "dates"} can be normalized. `}
+                  {listImpossible > 0 &&
+                    `${listImpossible} impossible ${listImpossible === 1 ? "date requires" : "dates require"} manual correction.`}
+                </>
+              ) : (
+                "Save revision to apply all pending corrections together, or discard to leave the stored revision unchanged."
+              )}
+            </div>
+            <div className="row wrap">
+              {storedNormalizableCount > 0 && listNormalizable > 0 && (
+                <button
+                  type="button"
+                  onClick={() => normalizeAllLegacy(workingSpec, false)}
+                >
+                  Normalize all legacy dates ({listNormalizable})
+                </button>
+              )}
+              {affectedQuestions.map((item) => (
+                <button
+                  type="button"
+                  key={item.id}
+                  onClick={() => openQuestionForEdit(item.id)}
+                >
+                  Fix “{item.prompt}”
+                </button>
+              ))}
+              {pendingDraft !== null && (
+                <>
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={!canSavePending}
+                    onClick={() => commitSpec(pendingDraft)}
+                  >
+                    Save revision
+                  </button>
+                  <button type="button" onClick={cancelRepairs}>
+                    Discard repairs
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       <div className="search">
         <Search />
         <input
@@ -1052,8 +1355,17 @@ export function Mapper({
           ))}
         </details>
       )}
-      {filtered.map((q, i) => {
+      {(() => {
+        const workingIssueIds = new Set(
+          findDateIssues(workingSpec.questions).map((issue) => issue.questionId),
+        );
+        return filtered.map((q, i) => {
         const linked = fields(q.id).flatMap(locations);
+        const origQ = spec.questions.find((item) => item.id === q.id);
+        const hasPendingEdit =
+          pendingDraft !== null &&
+          (!origQ || JSON.stringify(origQ) !== JSON.stringify(q));
+        const hasDateIssue = workingIssueIds.has(q.id);
         return (
           <div key={q.id}>
             {q.group !== filtered[i - 1]?.group && <h4>{q.group}</h4>}
@@ -1079,7 +1391,9 @@ export function Mapper({
                 ) : (
                   q.format !== "text" && <small>{q.format}</small>
                 )}
-                {q.review && <AlertTriangle color="#b66412" />}
+                {(q.review || hasDateIssue) && <AlertTriangle color="#b66412" />}
+                {hasDateIssue && <small className="warn">Fix date</small>}
+                {hasPendingEdit && <small>Unsaved</small>}
                 {defaultBadge(q) && <small>{defaultBadge(q)}</small>}
                 {!!q.default_rules?.length && <small>Default rules</small>}
                 {q.when && <small>Conditional</small>}
@@ -1142,13 +1456,13 @@ export function Mapper({
                   )}
                   {(q.default_rules ?? []).map((rule, rIdx) => (
                     <p key={rIdx}>
-                      {describeDefaultRule(rule, q, spec.questions)}
+                      {describeDefaultRule(rule, q, workingSpec.questions)}
                     </p>
                   ))}
                   {q.when && (
                     <p>
                       Shown when{" "}
-                      {spec.questions.find((t) => t.id === q.when)?.prompt} ·{" "}
+                      {workingSpec.questions.find((t) => t.id === q.when)?.prompt} ·{" "}
                       {(q.operator ?? "checked").replace("_", " ")} {q.match}
                     </p>
                   )}
@@ -1191,7 +1505,7 @@ export function Mapper({
                     </button>
                     <button
                       aria-label="Move down"
-                      disabled={idx === spec.questions.length - 1}
+                      disabled={idx === workingSpec.questions.length - 1}
                       onClick={() => move(1)}
                     >
                       <ArrowDown />
@@ -1202,7 +1516,8 @@ export function Mapper({
             </div>
           </div>
         );
-      })}
+      });
+      })()}
       {!filtered.length && <p>No matching questions.</p>}
     </>
   );
