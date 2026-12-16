@@ -233,6 +233,10 @@ function createFieldDragPlugin(onSelectField: (fieldName: string) => void) {
       },
       handleDOMEvents: {
         dragstart(view, event) {
+          if (!view.editable) {
+            event.preventDefault();
+            return true;
+          }
           const target = event.target as HTMLElement | null;
           const tokenEl = target?.closest?.(".word-token") as HTMLElement | null;
           if (!tokenEl) return false;
@@ -268,6 +272,10 @@ function createFieldDragPlugin(onSelectField: (fieldName: string) => void) {
           return true;
         },
         dragover(view, event) {
+          if (!view.editable) {
+            event.preventDefault();
+            return true;
+          }
           const ds = fieldDragPluginKey.getState(view.state);
           if (!ds || ds.fromPos === null) return false;
           event.preventDefault();
@@ -277,6 +285,10 @@ function createFieldDragPlugin(onSelectField: (fieldName: string) => void) {
           return true;
         },
         drop(view, event) {
+          if (!view.editable) {
+            event.preventDefault();
+            return true;
+          }
           const ds = fieldDragPluginKey.getState(view.state);
           if (!ds || ds.fromPos === null) return false;
           event.preventDefault();
@@ -693,6 +705,7 @@ export function WordEditor({
   }
 
   function openInsertPicker() {
+    if (savingRef.current) return;
     const view = viewRef.current;
     if (!view) return;
     const { from, to } = view.state.selection;
@@ -776,14 +789,18 @@ export function WordEditor({
 
     const view = new EditorView(host, {
       state,
+      editable: () => !savingRef.current,
       attributes: {
         role: "textbox",
         "aria-multiline": "true",
         "aria-label": "Word document editor",
+        "aria-readonly": "false",
+        "aria-disabled": "false",
         class: "word-editor-content",
       },
       clipboardTextSerializer: serializeSliceToPlainText,
       handleTextInput(v, from, to, text) {
+        if (savingRef.current) return true;
         const tr = maybeConvertTypedPlaceholder(
           v.state,
           from,
@@ -800,6 +817,7 @@ export function WordEditor({
       },
       handlePaste(v, event) {
         event.preventDefault();
+        if (savingRef.current) return true;
         const raw = event.clipboardData?.getData("text/plain") ?? "";
         if (!raw) return true;
         const marks = v.state.storedMarks || v.state.selection.$from.marks();
@@ -807,6 +825,13 @@ export function WordEditor({
         v.dispatch(closeHistory(v.state.tr.replaceSelection(slice).scrollIntoView()));
         v.dispatch(closeHistory(v.state.tr));
         return true;
+      },
+      handleDrop(_v, event) {
+        if (savingRef.current) {
+          event.preventDefault();
+          return true;
+        }
+        return false;
       },
       handleClickOn(_v, _pos, node) {
         if (node.type === wordSchema.nodes.field) {
@@ -818,6 +843,9 @@ export function WordEditor({
         return false;
       },
       dispatchTransaction(tr) {
+        if (savingRef.current && tr.docChanged) {
+          return;
+        }
         const next = view.state.apply(tr);
         view.updateState(next);
         syncToolbar(next);
@@ -869,6 +897,7 @@ export function WordEditor({
 
   // Helper to run a ProseMirror command from a toolbar button
   function exec(cmd: (s: EditorState, d?: (tr: EditorState["tr"]) => void) => boolean) {
+    if (savingRef.current) return;
     const view = viewRef.current;
     if (!view) return;
     cmd(view.state, view.dispatch);
@@ -913,6 +942,7 @@ export function WordEditor({
     fieldKey: string,
     range?: { from: number; to: number },
   ) {
+    if (savingRef.current) return;
     const view = viewRef.current;
     if (!view) return;
     const from = range ? Math.min(range.from, view.state.doc.content.size) : view.state.selection.from;
@@ -932,6 +962,7 @@ export function WordEditor({
   }
 
   function submitInsertPicker() {
+    if (savingRef.current) return;
     if (!picker) return;
     if (picker.tab === "new") {
       const label = picker.label.trim();
@@ -1053,6 +1084,7 @@ export function WordEditor({
   }
 
   function renamePlaceholder(meta: FieldMeta, rawNext: string) {
+    if (savingRef.current) return;
     const nextName = rawNext.trim();
     if (nextName === meta.name) {
       setRenameErrors((prev) => ({ ...prev, [meta.key]: "" }));
@@ -1119,6 +1151,7 @@ export function WordEditor({
   }
 
   function updateQuestion(qId: string, patch: Partial<Question>) {
+    if (savingRef.current) return;
     const next = questions.map((q) => (q.id === qId ? { ...q, ...patch } : q));
     questionsRef.current = next;
     setQuestions(next);
@@ -1126,6 +1159,7 @@ export function WordEditor({
   }
 
   function dismissDetachedMeta(meta: FieldMeta, removeQuestion: boolean) {
+    if (savingRef.current) return;
     stashedMetasRef.current.set(meta.name, meta);
     const nextMetas = fieldMetas.filter((m) => m.key !== meta.key);
     fieldMetasRef.current = nextMetas;
@@ -1279,7 +1313,25 @@ export function WordEditor({
       }
     }
 
-    savingRef.current = true;
+    const setEditorLocked = (locked: boolean) => {
+      savingRef.current = locked;
+      const v = viewRef.current;
+      if (!v) return;
+      v.setProps({
+        editable: () => !savingRef.current,
+        attributes: {
+          role: "textbox",
+          "aria-multiline": "true",
+          "aria-label": "Word document editor",
+          "aria-readonly": locked ? "true" : "false",
+          "aria-disabled": locked ? "true" : "false",
+          class: locked ? "word-editor-content saving" : "word-editor-content",
+        },
+      });
+    };
+
+    setEditorLocked(true);
+    setPicker(null);
     setSaving(true);
     try {
       const saved = await onSave({
@@ -1304,7 +1356,7 @@ export function WordEditor({
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      savingRef.current = false;
+      setEditorLocked(false);
       setSaving(false);
     }
   }
@@ -2084,10 +2136,12 @@ export function WordEditor({
               inList={Boolean(toolbarState.list)}
               disabled={saving}
               onChangeMargins={(next) => {
+                if (savingRef.current) return;
                 setMargins(next);
                 markDirty();
               }}
               onChangeIndents={(patch) => {
+                if (savingRef.current) return;
                 const view = viewRef.current;
                 if (!view) return;
                 setParagraphIndents(patch)(view.state, view.dispatch);
@@ -2254,13 +2308,14 @@ export function WordEditor({
               <div className="row wrap">
                 <button
                   type="button"
-                  disabled={!toolbarState.canUndo}
+                  disabled={!toolbarState.canUndo || saving}
                   onClick={() => exec(undo)}
                 >
                   <RotateCcw /> Undo
                 </button>
                 <button
                   type="button"
+                  disabled={saving}
                   onClick={() => insertFieldToken(meta.name, meta.key)}
                 >
                   Reinsert {meta.name}
@@ -2269,6 +2324,7 @@ export function WordEditor({
                   <button
                     type="button"
                     className="destructive"
+                    disabled={saving}
                     onClick={() => dismissDetachedMeta(meta, true)}
                   >
                     <Trash2 /> Remove unused question
@@ -2277,6 +2333,7 @@ export function WordEditor({
                   (otherActive.length > 0 || isChoice || !q) && (
                     <button
                       type="button"
+                      disabled={saving}
                       onClick={() => dismissDetachedMeta(meta, false)}
                     >
                       {isChoice ? "Keep interview-only" : "Keep other fields"}
@@ -2513,6 +2570,7 @@ export function WordEditor({
                                       allowFreeText={false}
                                       jurisdiction={existing?.jurisdiction}
                                       catalog={presets}
+                                      disabled={saving}
                                       onChange={(next) => {
                                         if (next === "__custom__") {
                                           const initOpts = q.options ?? [];
@@ -2583,6 +2641,7 @@ export function WordEditor({
                                         <button
                                           type="button"
                                           className="plain org-preview-link"
+                                          disabled={saving}
                                           onClick={() => {
                                             setChoiceDrafts((prev) => ({
                                               ...prev,

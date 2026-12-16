@@ -113,6 +113,7 @@ export async function reviseWordProject(
     document?: string;
     operationId?: string;
     onBootId?: (bootId?: string) => void;
+    onRequestSent?: () => void;
   },
 ): Promise<Project> {
   const intent: WordEditIntent = options?.intent ?? "simplified-copy";
@@ -134,6 +135,7 @@ export async function reviseWordProject(
   if (options?.sourceHash) form.append("source_hash", options.sourceHash);
   if (options?.document) form.append("document", options.document);
   if (options?.operationId) form.append("operation_id", options.operationId);
+  options?.onRequestSent?.();
   return api<Project>(`projects/${pid}/revise-word`, form);
 }
 

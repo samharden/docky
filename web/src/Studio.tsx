@@ -1028,6 +1028,7 @@ function InterviewStudio({
                   type: blob.type,
                 });
                 let capturedBootId: string | undefined;
+                let requestSent = false;
                 let updated: Project;
                 try {
                   updated = await reviseWordProject(
@@ -1046,16 +1047,24 @@ function InterviewStudio({
                       onBootId: (id) => {
                         capturedBootId = id;
                       },
+                      onRequestSent: () => {
+                        requestSent = true;
+                      },
                     },
                   );
                 } catch (e) {
-                  if (e instanceof ApiError) {
+                  const isDefinitiveClientRejection =
+                    e instanceof ApiError &&
+                    e.status >= 400 &&
+                    e.status < 500 &&
+                    e.status !== 408;
+                  if (isDefinitiveClientRejection) {
                     lostSaveRef.current = null;
                     throw e;
                   }
                   if (
-                    e instanceof Error &&
-                    e.message.includes("restart Docky")
+                    !requestSent ||
+                    (e instanceof Error && e.message.includes("restart Docky"))
                   ) {
                     lostSaveRef.current = null;
                     throw e;
@@ -1069,6 +1078,16 @@ function InterviewStudio({
                     baseRevision: effectiveRevision,
                     intent: editIntent,
                   };
+                  if (
+                    e instanceof ApiError &&
+                    (e.status === 408 || e.status >= 500) &&
+                    e.message ===
+                      "Could not complete that action. Check your entries and try again."
+                  ) {
+                    throw new Error(
+                      `The server did not confirm whether your save completed (HTTP ${e.status}). Try saving again to check the result before creating a duplicate.`,
+                    );
+                  }
                   throw e;
                 }
                 lostSaveRef.current = null;

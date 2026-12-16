@@ -1531,7 +1531,14 @@ export function serializeWordDoc(
       `<w:document ${attrs}><w:body>${bodyXml}${sectPr}</w:body></w:document>`,
   );
 
-  const bytes = new Uint8Array(zipSync(files));
+  // Use deterministic entry ordering and a fixed DOS timestamp so unchanged
+  // authored drafts serialize to identical bytes regardless of elapsed time.
+  const orderedFiles: Unzipped = {};
+  for (const key of Object.keys(files).sort()) {
+    orderedFiles[key] = files[key];
+  }
+  const fixedMtime = new Date(2000, 0, 1, 0, 0, 0);
+  const bytes = new Uint8Array(zipSync(orderedFiles, { mtime: fixedMtime }));
   return {
     bytes,
     blob: new Blob([bytes], { type: wordMime }),

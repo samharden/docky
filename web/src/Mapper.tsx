@@ -55,6 +55,7 @@ export function PresetSelect({
   allowFreeText,
   jurisdiction,
   catalog,
+  disabled,
   onChange,
 }: {
   ariaLabel: string;
@@ -62,6 +63,7 @@ export function PresetSelect({
   allowFreeText: boolean;
   jurisdiction?: string;
   catalog?: PresetCatalog;
+  disabled?: boolean;
   onChange: (next: string) => void;
 }) {
   const presets = catalog?.presets ?? [];
@@ -77,6 +79,7 @@ export function PresetSelect({
     <select
       aria-label={ariaLabel}
       value={value}
+      disabled={disabled}
       onChange={(e) => onChange(e.target.value)}
     >
       {allowFreeText && <option value="">Free text (no preset list)</option>}
