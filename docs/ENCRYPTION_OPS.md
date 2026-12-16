@@ -242,7 +242,17 @@ Fresh libraries are created at schema version 5 (which adds immutable encrypted 
    - Re-encrypts each Word document's current source and metadata under fresh `word_sources` contexts (`document=<doc>`), links verified surviving revisions (`status='available'`), and marks unverifiable legacy revisions `status='unavailable'` (never inventing missing revisions or falling back to newer bytes).
    - **Important:** Revisions already deleted by an earlier pre-v5 save cannot be recovered by `upgrade-schema`; recovering deleted historical originals requires an external backup taken before they were overwritten.
    - Re-running `upgrade-schema` on an already-upgraded library is a safe no-op (`"status": "already_upgraded"`).
-4. **Rollback:** If you have not reopened writes after upgrading, simply restore your pre-v5 backup copy (SQLite file or Postgres snapshot). If new writes have occurred after cutover, export any newly created templates/downloads first before rolling back.
+   - `upgrade-schema` verifies the upgraded library automatically; to run standalone authenticated decryption verification afterward, use `verify-backup`:
+     ```sh
+     # Local SQLite (live upgraded library or specific backup copy with --backup)
+     .venv/bin/python -m studio.encrypt_cli verify-backup --home /path/to/docky-home
+
+     # Hosted Postgres
+     .venv/bin/python -m studio.encrypt_cli verify-backup --postgres-env DATABASE_URL
+     ```
+4. **Rollback:**
+   - **Before writes resume:** Keep writers paused, restore the pre-v5 backup copy (SQLite file or Postgres snapshot/`pg_dump`), verify it with `verify-backup`, and redeploy/start the prior v4 release.
+   - **After writes have resumed:** Restoring an earlier backup will discard all documents, revisions, invitations, submissions, corrections, and approvals created after the backup was taken. Quiesce writers, take a fresh backup of the current v5 database first, export any newly created/revised templates as Docky ZIPs, and download newly received/corrected submission PDFs and answers before restoring the pre-v5 backup. There is no automated v5-to-v4 schema downgrade; post-upgrade submissions, approvals, and active invitation tokens cannot be merged automatically back into a v4 database and require manual archival and re-issuing links where needed.
 
 ---
 
