@@ -217,3 +217,12 @@ strong {
   color: #156d53;
   margin: 10px 0;
 }
+
+#word-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 28px;
+  border: 1px solid #dddfea;
+  background: white;
+  font: 17px/1.65 Georgia, serif;
+}

@@ -1,0 +1,333 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "later-controller-and-date",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_outcome", "type": "text", "group": "Visit", "prompt": "Outcome",
+          "default": "Fallback",
+          "default_rules": [
+            {"when": "q_place", "operator": "equals", "match": "Blue", "value": "Match"},
+            {"when": "q_place", "operator": "answered", "value": "Other"}
+          ]
+        },
+        {"id": "q_place", "type": "text", "group": "Visit", "prompt": "Place", "default": "Blue"},
+        {
+          "id": "q_event", "type": "text", "group": "Visit", "prompt": "Event",
+          "format": "date", "default": "07/04/2030"
+        },
+        {
+          "id": "q_follow", "type": "text", "group": "Visit", "prompt": "Follow up",
+          "when": "q_event", "operator": "equals", "match": "2030-07-04", "required": true
+        }
+      ],
+      "steps": [
+        {
+          "action": "new",
+          "answers": {"q_outcome": "Match", "q_place": "Blue", "q_event": "2030-07-04", "q_follow": ""},
+          "missing": ["q_follow"]
+        },
+        {
+          "action": "edit", "id": "q_follow", "value": "Bring ID",
+          "answers": {"q_outcome": "Match", "q_place": "Blue", "q_event": "2030-07-04", "q_follow": "Bring ID"},
+          "missing": [],
+          "output": {"q_outcome": "Match", "q_place": "Blue", "q_event": "07/04/2030", "q_follow": "Bring ID"}
+        },
+        {
+          "action": "edit", "id": "q_event", "value": "2030-07-05",
+          "answers": {"q_outcome": "Match", "q_place": "Blue", "q_event": "2030-07-05"},
+          "missing": [],
+          "output": {"q_outcome": "Match", "q_place": "Blue", "q_event": "07/05/2030", "q_follow": ""}
+        },
+        {
+          "action": "edit", "id": "q_event", "value": "07/04/2030",
+          "answers": {"q_outcome": "Match", "q_place": "Blue", "q_event": "2030-07-04", "q_follow": ""},
+          "missing": ["q_follow"]
+        },
+        {
+          "action": "edit", "id": "q_place", "value": "Green",
+          "answers": {"q_outcome": "Other", "q_place": "Green", "q_event": "2030-07-04", "q_follow": ""},
+          "missing": ["q_follow"]
+        },
+        {
+          "action": "edit", "id": "q_place", "value": "",
+          "answers": {"q_outcome": "Fallback", "q_place": "", "q_event": "2030-07-04", "q_follow": ""},
+          "missing": ["q_follow"]
+        }
+      ]
+    },
+    {
+      "id": "hidden-controller-and-manual-clear",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_notice", "type": "text", "group": "Delivery", "prompt": "Notice",
+          "default": "Pending",
+          "default_rules": [
+            {"when": "q_mail", "operator": "unchecked", "value": "Pickup"},
+            {"when": "q_mail", "operator": "checked", "value": "Mail"}
+          ]
+        },
+        {
+          "id": "q_mail", "type": "check", "group": "Delivery", "prompt": "Mail it?",
+          "when": "q_ready", "operator": "checked", "default": true
+        },
+        {"id": "q_ready", "type": "check", "group": "Delivery", "prompt": "Ready?"}
+      ],
+      "steps": [
+        {"action": "new", "answers": {"q_notice": "Pending", "q_ready": false}, "missing": []},
+        {"action": "edit", "id": "q_ready", "value": true, "answers": {"q_notice": "Mail", "q_mail": true, "q_ready": true}, "missing": []},
+        {"action": "edit", "id": "q_mail", "value": false, "answers": {"q_notice": "Pickup", "q_mail": false, "q_ready": true}, "missing": []},
+        {"action": "edit", "id": "q_notice", "value": "", "answers": {"q_notice": "", "q_mail": false, "q_ready": true}, "missing": []},
+        {"action": "edit", "id": "q_ready", "value": false, "answers": {"q_notice": "", "q_ready": false}, "missing": []},
+        {"action": "edit", "id": "q_ready", "value": true, "answers": {"q_notice": "", "q_mail": true, "q_ready": true}, "missing": []},
+        {"action": "new", "answers": {"q_notice": "Pending", "q_ready": false}, "missing": []}
+      ]
+    },
+    {
+      "id": "raw-choice-and-resumed-today",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_county", "type": "text", "group": "Filing", "prompt": "County",
+          "options": ["Orange", "Lake"], "default": "Orange", "transform": "upper"
+        },
+        {
+          "id": "q_date", "type": "text", "group": "Filing", "prompt": "Date",
+          "format": "date", "default_today": true
+        },
+        {
+          "id": "q_note", "type": "text", "group": "Filing", "prompt": "Note",
+          "default_rules": [{"when": "q_date", "operator": "is_today", "value": "Today"}]
+        }
+      ],
+      "steps": [
+        {
+          "action": "new",
+          "answers": {"q_county": "Orange", "q_date": "2030-07-04", "q_note": "Today"},
+          "missing": [],
+          "output": {"q_county": "ORANGE", "q_date": "07/04/2030", "q_note": "Today"}
+        },
+        {
+          "action": "resume", "today": "2030-07-05",
+          "saved": {"q_county": "Orange", "q_date": "07/04/2030", "q_note": ""},
+          "answers": {"q_county": "Orange", "q_date": "2030-07-04", "q_note": ""},
+          "missing": [],
+          "output": {"q_county": "ORANGE", "q_date": "07/04/2030", "q_note": ""}
+        },
+        {
+          "action": "edit", "id": "q_date", "value": "2030-07-05",
+          "answers": {"q_county": "Orange", "q_date": "2030-07-05", "q_note": ""},
+          "missing": []
+        }
+      ]
+    },
+    {
+      "id": "diamond-and-first-match-blank-false",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_summary", "type": "text", "group": "Plan", "prompt": "Summary",
+          "when": "q_left", "operator": "equals", "match": "Go",
+          "default": "Fallback",
+          "default_rules": [
+            {"when": "q_right", "operator": "equals", "match": "Clear", "value": ""},
+            {"when": "q_right", "operator": "answered", "value": "Merged"}
+          ]
+        },
+        {
+          "id": "q_flag", "type": "check", "group": "Plan", "prompt": "Active flag",
+          "default": true,
+          "default_rules": [
+            {"when": "q_seed", "operator": "equals", "match": "Zero", "value": false},
+            {"when": "q_seed", "operator": "answered", "value": true}
+          ]
+        },
+        {
+          "id": "q_right", "type": "text", "group": "Plan", "prompt": "Right branch",
+          "default_rules": [
+            {"when": "q_seed", "operator": "equals", "match": "Zero", "value": "Clear"},
+            {"when": "q_seed", "operator": "equals", "match": "One", "value": "Set"}
+          ]
+        },
+        {
+          "id": "q_left", "type": "text", "group": "Plan", "prompt": "Left branch",
+          "default_rules": [
+            {"when": "q_seed", "operator": "answered", "value": "Go"}
+          ]
+        },
+        {"id": "q_seed", "type": "text", "group": "Plan", "prompt": "Seed", "default": "Zero"}
+      ],
+      "steps": [
+        {
+          "action": "new",
+          "answers": {"q_summary": "", "q_flag": false, "q_right": "Clear", "q_left": "Go", "q_seed": "Zero"},
+          "missing": [],
+          "output": {"q_summary": "", "q_flag": false, "q_right": "Clear", "q_left": "Go", "q_seed": "Zero"}
+        },
+        {
+          "action": "edit", "id": "q_seed", "value": "One",
+          "answers": {"q_summary": "Merged", "q_flag": true, "q_right": "Set", "q_left": "Go", "q_seed": "One"},
+          "missing": [],
+          "output": {"q_summary": "Merged", "q_flag": true, "q_right": "Set", "q_left": "Go", "q_seed": "One"}
+        },
+        {
+          "action": "edit", "id": "q_seed", "value": "",
+          "answers": {"q_flag": true, "q_right": "", "q_left": "", "q_seed": ""},
+          "missing": [],
+          "output": {"q_summary": "", "q_flag": true, "q_right": "", "q_left": "", "q_seed": ""}
+        }
+      ]
+    },
+    {
+      "id": "dates-leap-contains-and-invalid",
+      "today": "2028-02-29",
+      "questions": [
+        {
+          "id": "q_when", "type": "text", "group": "Calendar", "prompt": "Hearing date",
+          "format": "date", "default": "02/29/2028"
+        },
+        {
+          "id": "q_leap_note", "type": "text", "group": "Calendar", "prompt": "Leap note",
+          "when": "q_when", "operator": "contains", "match": "2028-02",
+          "default_rules": [
+            {"when": "q_when", "operator": "is_today", "value": "Leap today"},
+            {"when": "q_when", "operator": "before_today", "value": "Earlier"},
+            {"when": "q_when", "operator": "after_today", "value": "Later"}
+          ]
+        },
+        {
+          "id": "q_not_leap", "type": "text", "group": "Calendar", "prompt": "Other day",
+          "when": "q_when", "operator": "not_equals", "match": "02/29/2028"
+        }
+      ],
+      "steps": [
+        {
+          "action": "new",
+          "answers": {"q_when": "2028-02-29", "q_leap_note": "Leap today"},
+          "missing": [],
+          "output": {"q_when": "02/29/2028", "q_leap_note": "Leap today", "q_not_leap": ""}
+        },
+        {
+          "action": "edit", "id": "q_when", "value": "02/28/2028",
+          "answers": {"q_when": "2028-02-28", "q_leap_note": "Earlier", "q_not_leap": ""},
+          "missing": [],
+          "output": {"q_when": "02/28/2028", "q_leap_note": "Earlier", "q_not_leap": ""}
+        },
+        {
+          "action": "edit", "id": "q_when", "value": "2029-02-29",
+          "invalid": true,
+          "answers": {"q_when": "2029-02-29"},
+          "missing": []
+        }
+      ]
+    },
+    {
+      "id": "numeric-currency-zero-and-text-visibility",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_amount", "type": "text", "group": "Fees", "prompt": "Amount",
+          "format": "currency", "required": true
+        },
+        {
+          "id": "q_tier", "type": "text", "group": "Fees", "prompt": "Tier",
+          "default": "Standard",
+          "default_rules": [
+            {"when": "q_amount", "operator": "equals", "match": "0", "value": "Waived"},
+            {"when": "q_amount", "operator": "at_least", "match": "$1,000.50", "value": "High"},
+            {"when": "q_amount", "operator": "greater_than", "match": "0", "value": "Paid"}
+          ]
+        },
+        {
+          "id": "q_zero_reason", "type": "text", "group": "Fees", "prompt": "Zero reason",
+          "when": "q_amount", "operator": "equals", "match": "0"
+        }
+      ],
+      "steps": [
+        {
+          "action": "new",
+          "answers": {"q_amount": "", "q_tier": "Standard"},
+          "missing": ["q_amount"]
+        },
+        {
+          "action": "edit", "id": "q_amount", "value": "0",
+          "answers": {"q_amount": "0", "q_tier": "Waived", "q_zero_reason": ""},
+          "missing": [],
+          "output": {"q_amount": "0", "q_tier": "Waived", "q_zero_reason": ""}
+        },
+        {
+          "action": "edit", "id": "q_amount", "value": "$0.00",
+          "answers": {"q_amount": "$0.00", "q_tier": "Waived"},
+          "missing": [],
+          "output": {"q_amount": "$0.00", "q_tier": "Waived", "q_zero_reason": ""}
+        },
+        {
+          "action": "edit", "id": "q_amount", "value": "$1,250.50",
+          "answers": {"q_amount": "$1,250.50", "q_tier": "High"},
+          "missing": [],
+          "output": {"q_amount": "$1,250.50", "q_tier": "High", "q_zero_reason": ""}
+        },
+        {
+          "action": "edit", "id": "q_amount", "value": "$1,23.45",
+          "invalid": true,
+          "answers": {"q_amount": "$1,23.45", "q_tier": "Standard"},
+          "missing": []
+        }
+      ]
+    },
+    {
+      "id": "presets-required-check-sample-correction-stale-draft",
+      "today": "2030-07-04",
+      "questions": [
+        {
+          "id": "q_county", "type": "text", "group": "Case", "prompt": "County",
+          "preset": "counties:FL", "transform": "title", "default": "Miami-Dade"
+        },
+        {
+          "id": "q_ack", "type": "check", "group": "Case", "prompt": "Confirm",
+          "required": true
+        },
+        {
+          "id": "q_filed", "type": "text", "group": "Case", "prompt": "Filed on",
+          "format": "date", "when": "q_ack", "operator": "checked", "default_today": true
+        }
+      ],
+      "steps": [
+        {
+          "action": "sample",
+          "saved": {"q_ack": true},
+          "answers": {"q_county": "", "q_ack": true, "q_filed": ""},
+          "missing": [],
+          "output": {"q_county": "", "q_ack": true, "q_filed": ""}
+        },
+        {
+          "action": "correction",
+          "saved": {"q_county": "Orange", "q_ack": false},
+          "answers": {"q_county": "Orange", "q_ack": false},
+          "missing": ["q_ack"]
+        },
+        {
+          "action": "edit", "id": "q_ack", "value": true,
+          "answers": {"q_county": "Orange", "q_ack": true, "q_filed": ""},
+          "missing": [],
+          "output": {"q_county": "Orange", "q_ack": true, "q_filed": ""}
+        },
+        {
+          "action": "resume", "today": "2030-07-06",
+          "saved": {"q_county": "Orange", "q_ack": false, "q_filed": "07/04/2030"},
+          "answers": {"q_county": "Orange", "q_ack": false},
+          "missing": ["q_ack"]
+        },
+        {
+          "action": "edit", "id": "q_ack", "value": true,
+          "answers": {"q_county": "Orange", "q_ack": true, "q_filed": "2030-07-06"},
+          "missing": [],
+          "output": {"q_county": "Orange", "q_ack": true, "q_filed": "07/06/2030"}
+        }
+      ]
+    }
+  ]
+}

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from . import hosted
 from .crypto import CryptoError, is_encrypted_text
+from .model import static_default_key
 
 MODEL = "jev-latest"
 USD_PER_MILLION = 0.042
@@ -781,7 +782,9 @@ def _field_kind(q, text):
 def organization(spec, info, offset):
     """Rank across the full revision, sending only one bounded target group per call."""
     items = spec.questions
-    controllers = {q.when for q in items if q.when}
+    controllers = {q.when for q in items if q.when} | {
+        r.when for q in items for r in q.default_rules
+    }
     linked = {q.id: [] for q in items}
     for field in info["fields"]:
         key = spec.bindings[field["id"]].question
@@ -920,6 +923,12 @@ def organization(spec, info, offset):
             return False
         if o.format != q.format and "text" not in (o.format, q.format):
             return False
+        if o.transform != q.transform:
+            return False
+        if o.default_today != q.default_today or static_default_key(
+            o
+        ) != static_default_key(q):
+            return False
         if (o.preset or o.options) and (q.preset or q.options) and (
             o.preset != q.preset or o.options != q.options
         ):
@@ -994,7 +1003,7 @@ def organization(spec, info, offset):
             + "Using the interview outline and surrounding fields, pick a section only if clearly more appropriate than the current group.",
             section_choices,
         )
-        if q.when or q.id in controllers or not linked[q.id]:
+        if q.when or q.default_rules or q.id in controllers or not linked[q.id]:
             return
 
         index_of = {item.id: idx for idx, item in enumerate(items)}
@@ -1021,7 +1030,7 @@ def organization(spec, info, offset):
                 dist,
             )
 
-        previous = [o for o in items[:i] if not o.when]
+        previous = [o for o in items[:i] if not o.when and not o.default_rules]
         matches = [o for o in previous if compatible_duplicate(o, q)]
         if matches:
             choices[q.id + "_duplicate"] = choice(

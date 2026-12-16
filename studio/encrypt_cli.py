@@ -85,6 +85,7 @@ MIGRATION_TABLE_ORDER = (
 ROTATION_TABLE_ORDER = (
     "workspaces",
     "projects",
+    "word_sources",
     "interviews",
     "revisions",
     "suites",
@@ -100,6 +101,7 @@ REKEY_TABLE_ORDER = (
     "library_meta",
     "workspaces",
     "projects",
+    "word_sources",
     "revisions",
     "suites",
     "layouts",
@@ -111,6 +113,7 @@ REKEY_TABLE_ORDER = (
 PROTECTED_TEXT_COLUMNS: dict[str, tuple[str, ...]] = {
     "workspaces": ("name",),
     "projects": ("name", "info"),
+    "word_sources": ("info",),
     "interviews": ("name",),
     "revisions": ("spec", "report", "reviewer"),
     "suites": ("cases",),
@@ -128,6 +131,7 @@ PROTECTED_TEXT_COLUMNS: dict[str, tuple[str, ...]] = {
 
 PROTECTED_BLOB_COLUMNS: dict[str, tuple[str, ...]] = {
     "projects": ("source",),
+    "word_sources": ("source",),
     "outputs": ("pdf",),
     "invitations": ("pdf", "corrected_pdf"),
 }
@@ -1146,6 +1150,31 @@ def migrate_library(
             manifest["state"] = "migrated"
             _write_json_0600(manifest_path, manifest)
 
+        # If the migrated database included Word documents, associate their surviving
+        # revisions with verified word_sources rows under the v5 schema.
+        with _open_dest(
+            dest_home=dest_home, dest_postgres=dest_postgres, create_fresh=False
+        ) as (dst_con, dst_is_pg):
+            trust_cfg = None
+            if hosted_dest:
+                trust_cfg = keystore.TrustConfig(
+                    library_id=manifest["library_id"],
+                    provider=manifest["provider"],
+                    allowed_key_ids=tuple(manifest["allowed_key_ids"]),
+                )
+            post_crypto = storage.open_library(
+                dst_con,
+                home=dest_home,
+                hosted_mode=hosted_dest,
+                provider=provider,
+                trust=trust_cfg,
+            )
+            _backfill_word_history_in_tx(dst_con, post_crypto, is_postgres=dst_is_pg)
+            if dst_is_pg:
+                dst_con.conn.commit()
+            else:
+                dst_con.commit()
+
     return {
         "status": "migrated",
         "library_id": manifest["library_id"],
@@ -1498,9 +1527,10 @@ def verify_migration(
 # ---------------------------------------------------------------------------
 
 
-def _used_key_ids_in_db(con) -> set[str]:
+def _used_key_ids_in_db(con, *, is_postgres: bool = False) -> set[str]:
     """Return every key_id already present in library_meta, library_keys, or stored envelopes."""
     used: set[str] = set()
+    tables = storage.existing_tables(con, is_postgres=is_postgres)
     meta = con.execute(
         "SELECT active_key_id, key_check, hmac_key_envelope FROM library_meta WHERE id=1"
     ).fetchone()
@@ -1511,11 +1541,15 @@ def _used_key_ids_in_db(con) -> set[str]:
     for row in con.execute("SELECT key_id FROM library_keys").fetchall():
         used.add(str(row[0]))
     for table, cols in PROTECTED_TEXT_COLUMNS.items():
+        if table not in tables:
+            continue
         for row in con.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall():
             for col in cols:
                 if row[col] is not None:
                     used.add(unpack_text(row[col]).key_id)
     for table, cols in PROTECTED_BLOB_COLUMNS.items():
+        if table not in tables:
+            continue
         for row in con.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall():
             for col in cols:
                 b = _as_bytes(row[col])
@@ -1525,9 +1559,14 @@ def _used_key_ids_in_db(con) -> set[str]:
 
 
 def _ensure_key_id_unused(
-    con, lib: str, new_key_id: str, active_provider: keystore.KeyProvider
+    con,
+    lib: str,
+    new_key_id: str,
+    active_provider: keystore.KeyProvider,
+    *,
+    is_postgres: bool = False,
 ) -> None:
-    if new_key_id in _used_key_ids_in_db(con):
+    if new_key_id in _used_key_ids_in_db(con, is_postgres=is_postgres):
         raise CryptoError(
             f"Key ID {new_key_id!r} has already been used in this library. Choose a fresh key ID."
         )
@@ -1626,7 +1665,9 @@ def rotate_keys(
             )
         else:
             previous_key_id = crypto.active_key_id
-            _ensure_key_id_unused(con, lib, new_key_id, active_provider)
+            _ensure_key_id_unused(
+                con, lib, new_key_id, active_provider, is_postgres=is_pg
+            )
             if hosted_mode and new_key_id not in crypto.allowed_key_ids:
                 raise KeyMismatchError(
                     f"Preapprove {new_key_id!r} in DOCKY_ALLOWED_KEY_IDS alongside "
@@ -1834,6 +1875,25 @@ def rotate_keys(
                             (n_val, i_val, s_val, pid),
                         )
                         updated_count += int(c1) + int(c2) + int(c3)
+            elif table == "word_sources":
+                if "word_sources" in storage.existing_tables(con, is_postgres=is_pg):
+                    for r in con.execute(
+                        "SELECT id, document, info, source FROM word_sources"
+                    ).fetchall():
+                        vid, doc_id = r["id"], r["document"]
+                        i_val, c1 = transform_text(
+                            r["info"], storage.ctx_word_source(lib, doc_id, vid, "info")
+                        )
+                        s_val, c2 = transform_bytes(
+                            r["source"],
+                            storage.ctx_word_source(lib, doc_id, vid, "source"),
+                        )
+                        if c1 or c2:
+                            con.execute(
+                                "UPDATE word_sources SET info=?, source=? WHERE id=?",
+                                (i_val, s_val, vid),
+                            )
+                            updated_count += int(c1) + int(c2)
             elif table == "interviews":
                 for r in con.execute(
                     "SELECT id, workspace, document, name FROM interviews"
@@ -2095,6 +2155,22 @@ def verify_encrypted_library(
             note_bytes(r["source"], storage.ctx_project(lib, r["id"], "source"))
         checked["projects"] = len(rows)
 
+        tables = storage.existing_tables(con, is_postgres=hosted_mode)
+        if not hosted_mode:
+            version = int(con.execute("PRAGMA user_version").fetchone()[0])
+            if version == storage.SCHEMA_VERSION and not (
+                "word_sources" in tables and "revision_sources" in tables
+            ):
+                raise DataIntegrityError(
+                    "Schema version 5 is missing Word history tables."
+                )
+            if version == storage.LEGACY_ENCRYPTED_SCHEMA_VERSION and (
+                "word_sources" in tables or "revision_sources" in tables
+            ):
+                raise DataIntegrityError(
+                    "Partial Word history tables found on schema version 4."
+                )
+
         rows = con.execute(
             "SELECT id, workspace, document, name, name_hmac FROM interviews"
         ).fetchall()
@@ -2122,6 +2198,17 @@ def verify_encrypted_library(
                 storage.ctx_revision(lib, r["project"], r["rev"], "reviewer"),
             )
         checked["revisions"] = len(rows)
+
+        if "word_sources" in tables or "revision_sources" in tables:
+            wh_counts = _verify_word_history_completeness(
+                con,
+                crypto,
+                is_postgres=hosted_mode,
+                note_text=note_text,
+                note_bytes=note_bytes,
+            )
+            checked["word_sources"] = wh_counts["word_sources"]
+            checked["revision_sources"] = wh_counts["revision_sources"]
 
         rows = con.execute("SELECT project, rev, cases FROM suites").fetchall()
         for r in rows:
@@ -2445,6 +2532,568 @@ def import_recovery_package(
 
 
 # ---------------------------------------------------------------------------
+# 8. upgrade-schema (explicit transactional v4 -> v5 Word history upgrade)
+# ---------------------------------------------------------------------------
+
+
+def _word_revision_matches_source(
+    spec_str: str | None, info: dict[str, Any], suite_cases: Any = None
+) -> bool:
+    """Validate that a legacy Word revision's Spec (and exact suite) fits the surviving source."""
+    from pydantic import ValidationError
+
+    from .model import Spec
+
+    if not spec_str or not info.get("word") or not info.get("fields"):
+        return False
+    try:
+        spec = Spec.model_validate_json(spec_str)
+    except (ValidationError, ValueError):
+        return False
+    field_ids = {f["id"] for f in info["fields"]}
+    if set(spec.bindings.keys()) != field_ids:
+        return False
+    try:
+        spec.check(info, allow_fault=False, allow_repairable_conditions=True)
+    except ValueError:
+        return False
+    if suite_cases is not None:
+        if not isinstance(suite_cases, list):
+            return False
+        for case in suite_cases:
+            if not isinstance(case, dict):
+                return False
+            expected = case.get("expected")
+            if not isinstance(expected, dict) or not set(expected.keys()) <= field_ids:
+                return False
+    return True
+
+
+def _backfill_word_history_in_tx(
+    con, crypto: storage.LibraryCrypto, *, is_postgres: bool
+) -> dict[str, int]:
+    """Associate surviving Word revisions with verified word_sources rows inside an active tx."""
+    lib = crypto.library_id
+    counts = {
+        "word_documents": 0,
+        "pdf_documents": 0,
+        "word_sources_created": 0,
+        "word_revisions_verified": 0,
+        "word_revisions_unavailable": 0,
+        "word_revisions_already_linked": 0,
+    }
+    proj_rows = con.execute("SELECT id, info, source FROM projects ORDER BY id").fetchall()
+    for p in proj_rows:
+        doc_id = p["id"]
+        info = crypto.decrypt_json(
+            storage.ctx_project(lib, doc_id, "info"), p["info"]
+        )
+        if not isinstance(info, dict) or not info.get("word"):
+            counts["pdf_documents"] += 1
+            continue
+        counts["word_documents"] += 1
+        src_bytes = crypto.decrypt_bytes(
+            storage.ctx_project(lib, doc_id, "source"), _as_bytes(p["source"])
+        )
+        if src_bytes is None:
+            raise DataIntegrityError("Word project is missing encrypted source bytes.")
+        actual_hash = hashlib.sha256(src_bytes).hexdigest()
+        if actual_hash != info.get("hash"):
+            raise DataIntegrityError(
+                "Word project source bytes do not match recorded hash."
+            )
+
+        # Reuse an existing word_sources row for this document if its hash already matches
+        # (ensures upgrade-schema is repeatable / idempotent).
+        vid = None
+        for existing_ws in con.execute(
+            "SELECT id, info FROM word_sources WHERE document=? ORDER BY created DESC, id DESC",
+            (doc_id,),
+        ).fetchall():
+            ws_info = crypto.decrypt_json(
+                storage.ctx_word_source(lib, doc_id, existing_ws["id"], "info"),
+                existing_ws["info"],
+            )
+            if isinstance(ws_info, dict) and ws_info.get("hash") == actual_hash:
+                vid = existing_ws["id"]
+                break
+
+        if vid is None:
+            vid = uuid4().hex
+            enc_info = crypto.encrypt_json(
+                storage.ctx_word_source(lib, doc_id, vid, "info"), info
+            )
+            enc_src = crypto.encrypt_bytes(
+                storage.ctx_word_source(lib, doc_id, vid, "source"), src_bytes
+            )
+            con.execute(
+                "INSERT INTO word_sources(id, document, info, source) VALUES(?,?,?,?)",
+                (vid, doc_id, enc_info, enc_src),
+            )
+            counts["word_sources_created"] += 1
+
+        interviews = con.execute(
+            "SELECT id FROM interviews WHERE document=? ORDER BY id", (doc_id,)
+        ).fetchall()
+        for iv in interviews:
+            iv_id = iv["id"]
+            revs = con.execute(
+                "SELECT rev, spec FROM revisions WHERE project=? ORDER BY rev",
+                (iv_id,),
+            ).fetchall()
+            for r in revs:
+                rev_num = r["rev"]
+                existing_rs = con.execute(
+                    "SELECT status FROM revision_sources WHERE project=? AND rev=?",
+                    (iv_id, rev_num),
+                ).fetchone()
+                if existing_rs is not None:
+                    counts["word_revisions_already_linked"] += 1
+                    continue
+                spec_str = crypto.decrypt_json_str(
+                    storage.ctx_revision(lib, iv_id, rev_num, "spec"), r["spec"]
+                )
+                suite_row = con.execute(
+                    "SELECT cases FROM suites WHERE project=? AND rev=?",
+                    (iv_id, rev_num),
+                ).fetchone()
+                suite_cases = (
+                    crypto.decrypt_json(
+                        storage.ctx_suite(lib, iv_id, rev_num), suite_row["cases"]
+                    )
+                    if suite_row is not None
+                    else None
+                )
+                if _word_revision_matches_source(spec_str, info, suite_cases):
+                    con.execute(
+                        "INSERT INTO revision_sources(project, rev, document, source_version, status) "
+                        "VALUES(?,?,?,?,?)",
+                        (iv_id, rev_num, doc_id, vid, "available"),
+                    )
+                    counts["word_revisions_verified"] += 1
+                else:
+                    con.execute(
+                        "INSERT INTO revision_sources(project, rev, document, source_version, status) "
+                        "VALUES(?,?,?,NULL,?)",
+                        (iv_id, rev_num, doc_id, "unavailable"),
+                    )
+                    counts["word_revisions_unavailable"] += 1
+    return counts
+
+
+def _schema_upgrade_state(con: Any, *, is_postgres: bool) -> str:
+    """Classify library schema as genuine 'v4' or already 'v5'; fail closed on partial state."""
+    tables = storage.existing_tables(con, is_postgres=is_postgres)
+    has_ws = "word_sources" in tables
+    has_rs = "revision_sources" in tables
+    if not is_postgres:
+        version = int(con.execute("PRAGMA user_version").fetchone()[0])
+        if version == storage.LEGACY_ENCRYPTED_SCHEMA_VERSION:
+            if has_ws or has_rs:
+                raise DataIntegrityError(
+                    "Partial Word history tables found on schema version 4."
+                )
+            return "v4"
+        if version == storage.SCHEMA_VERSION:
+            if not (has_ws and has_rs):
+                raise DataIntegrityError(
+                    "Schema version 5 is missing Word history tables."
+                )
+            return "v5"
+        raise KeyMismatchError(
+            f"Unsupported SQLite schema version {version} for upgrade."
+        )
+    if not has_ws and not has_rs:
+        return "v4"
+    if has_ws and has_rs:
+        return "v5"
+    raise DataIntegrityError("Partial Word history schema detected on PostgreSQL.")
+
+
+def _verify_word_history_completeness(
+    con: Any,
+    crypto: Any,
+    *,
+    is_postgres: bool,
+    note_text: Any = None,
+    note_bytes: Any = None,
+) -> dict[str, int]:
+    """Verify v5 Word history integrity and bidirectional completeness.
+
+    Checks:
+      1. Both word_sources and revision_sources tables exist.
+      2. Every word_sources row belongs to a Word document, decrypts, and matches its SHA-256.
+      3. Every Word project's current source is present in word_sources with a matching hash.
+      4. Every revision_sources row references an existing Word revision and valid source_version/status.
+      5. Every Word revision has an explicit revision_sources row (available or unavailable).
+    """
+    tables = storage.existing_tables(con, is_postgres=is_postgres)
+    if "word_sources" not in tables or "revision_sources" not in tables:
+        raise DataIntegrityError("Word history schema is incomplete.")
+
+    lib = crypto.library_id
+
+    def _dec_json(raw: Any, ctx: Any) -> Any:
+        if note_text is not None:
+            return note_text(raw, ctx)
+        return crypto.decrypt_json(ctx, raw)
+
+    def _dec_bytes(raw: Any, ctx: Any) -> bytes | None:
+        if note_bytes is not None:
+            return note_bytes(raw, ctx)
+        b = _as_bytes(raw)
+        return None if b is None else crypto.decrypt_bytes(ctx, b)
+
+    word_doc_hashes: dict[str, str] = {}
+    pdf_docs = 0
+    for p in con.execute("SELECT id, info, source FROM projects ORDER BY id").fetchall():
+        doc_id = p["id"]
+        info = crypto.decrypt_json(storage.ctx_project(lib, doc_id, "info"), p["info"])
+        if not isinstance(info, dict) or not info.get("word"):
+            pdf_docs += 1
+            continue
+        src_bytes = crypto.decrypt_bytes(
+            storage.ctx_project(lib, doc_id, "source"), _as_bytes(p["source"])
+        )
+        expected_hash = info.get("hash")
+        if (
+            src_bytes is None
+            or not isinstance(expected_hash, str)
+            or hashlib.sha256(src_bytes).hexdigest() != expected_hash
+        ):
+            raise DataIntegrityError(
+                "Word project source bytes failed integrity check."
+            )
+        word_doc_hashes[doc_id] = expected_hash
+
+    ws_rows = con.execute(
+        "SELECT id, document, info, source FROM word_sources"
+    ).fetchall()
+    ws_docs: dict[str, str] = {}
+    ws_hashes_by_doc: dict[str, set[str]] = {}
+    for r in ws_rows:
+        vid, doc_id = r["id"], r["document"]
+        if doc_id not in word_doc_hashes:
+            raise DataIntegrityError(
+                "word_sources row references a missing or non-Word document."
+            )
+        info_obj = _dec_json(r["info"], storage.ctx_word_source(lib, doc_id, vid, "info"))
+        src_bytes = _dec_bytes(
+            r["source"], storage.ctx_word_source(lib, doc_id, vid, "source")
+        )
+        if not isinstance(info_obj, dict) or src_bytes is None:
+            raise DataIntegrityError("word_sources row is missing info or source.")
+        src_hash = info_obj.get("hash")
+        if not isinstance(src_hash, str) or hashlib.sha256(src_bytes).hexdigest() != src_hash:
+            raise DataIntegrityError(
+                "word_sources source bytes do not match recorded hash."
+            )
+        ws_docs[vid] = doc_id
+        ws_hashes_by_doc.setdefault(doc_id, set()).add(src_hash)
+
+    for doc_id, expected_hash in word_doc_hashes.items():
+        if expected_hash not in ws_hashes_by_doc.get(doc_id, set()):
+            raise DataIntegrityError(
+                "Word document current source is missing from word_sources."
+            )
+
+    iv_doc = {
+        r["id"]: r["document"]
+        for r in con.execute("SELECT id, document FROM interviews").fetchall()
+    }
+    all_revs: set[tuple[str, int]] = set()
+    word_revs: set[tuple[str, int]] = set()
+    for r in con.execute("SELECT project, rev FROM revisions").fetchall():
+        key = (r["project"], int(r["rev"]))
+        all_revs.add(key)
+        if iv_doc.get(r["project"]) in word_doc_hashes:
+            word_revs.add(key)
+
+    rs_rows = con.execute(
+        "SELECT project, rev, document, source_version, status FROM revision_sources"
+    ).fetchall()
+    rs_keys: set[tuple[str, int]] = set()
+    for r in rs_rows:
+        key = (r["project"], int(r["rev"]))
+        if key not in all_revs:
+            raise DataIntegrityError(
+                "revision_sources row references a missing revision."
+            )
+        expected_doc = iv_doc.get(r["project"])
+        if expected_doc is None or expected_doc != r["document"]:
+            raise DataIntegrityError(
+                "revision_sources document does not match owning interview."
+            )
+        if expected_doc not in word_doc_hashes:
+            raise DataIntegrityError(
+                "revision_sources row references a non-Word document."
+            )
+        if r["status"] == "available":
+            sv = r["source_version"]
+            if not sv or ws_docs.get(sv) != r["document"]:
+                raise DataIntegrityError(
+                    "revision_sources references a missing or unrelated word_sources row."
+                )
+        elif r["status"] == "unavailable":
+            if r["source_version"] is not None:
+                raise DataIntegrityError(
+                    "unavailable revision_sources row must not reference a source_version."
+                )
+        else:
+            raise DataIntegrityError("Invalid revision_sources status.")
+        rs_keys.add(key)
+
+    missing_links = word_revs - rs_keys
+    if missing_links:
+        raise DataIntegrityError(
+            f"Word revision history is incomplete: {len(missing_links)} revision(s) missing revision_sources."
+        )
+
+    return {
+        "word_sources": len(ws_rows),
+        "revision_sources": len(rs_rows),
+        "word_documents": len(word_doc_hashes),
+        "pdf_documents": pdf_docs,
+        "word_revisions_already_linked": len(rs_keys),
+    }
+
+
+def upgrade_word_history_schema(
+    *,
+    home: Path | None = None,
+    postgres_dsn: str | None = None,
+    dry_run: bool = False,
+    provider: keystore.KeyProvider | None = None,
+    trust: keystore.TrustConfig | None = None,
+) -> dict[str, Any]:
+    """Explicit, transactional, repeatable v4 -> v5 schema upgrade for Word revision history.
+
+    With dry_run=True, performs strictly read-only preflight inspection without mutating the DB.
+    Legacy backfill runs ONLY during a genuine v4 -> v5 transition; on v5, preflight and apply
+    strictly verify bidirectional completeness and fail closed on damaged history.
+    Never called automatically at app startup.
+    """
+    if bool(home) == bool(postgres_dsn):
+        raise ValueError(
+            "Specify exactly one of --home or --postgres-env/--postgres-file."
+        )
+    hosted_mode = postgres_dsn is not None
+
+    if dry_run:
+        if not hosted_mode:
+            assert home is not None
+            db_path = home / "studio.sqlite"
+            con = _open_sqlite_readonly(db_path)
+            close_fn = con.close
+            raw_pg = None
+        else:
+            assert postgres_dsn is not None
+            raw_pg = _connect_postgres(postgres_dsn)
+            raw_pg.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            con = hosted.Connection(raw_pg)
+
+            def close_fn():
+                raw_pg.rollback()
+                raw_pg.close()
+        try:
+            state = _schema_upgrade_state(con, is_postgres=hosted_mode)
+            crypto = storage.open_library(
+                con,
+                home=home,
+                hosted_mode=hosted_mode,
+                provider=provider,
+                trust=trust,
+            )
+            lib = crypto.library_id
+            if state == "v5":
+                wh = _verify_word_history_completeness(
+                    con, crypto, is_postgres=hosted_mode
+                )
+                return {
+                    "status": "preflight",
+                    "backend": "postgres" if hosted_mode else "sqlite",
+                    "library_id": lib,
+                    "already_upgraded": True,
+                    "target_schema_version": storage.SCHEMA_VERSION,
+                    "word_documents": wh["word_documents"],
+                    "pdf_documents": wh["pdf_documents"],
+                    "word_revisions_to_verify": 0,
+                    "word_revisions_unavailable": 0,
+                    "word_revisions_already_linked": wh["word_revisions_already_linked"],
+                }
+            word_docs = 0
+            pdf_docs = 0
+            to_verify = 0
+            unavailable = 0
+            for p in con.execute(
+                "SELECT id, info, source FROM projects ORDER BY id"
+            ).fetchall():
+                doc_id = p["id"]
+                info = crypto.decrypt_json(
+                    storage.ctx_project(lib, doc_id, "info"), p["info"]
+                )
+                if not isinstance(info, dict) or not info.get("word"):
+                    pdf_docs += 1
+                    continue
+                word_docs += 1
+                src_bytes = crypto.decrypt_bytes(
+                    storage.ctx_project(lib, doc_id, "source"), _as_bytes(p["source"])
+                )
+                if (
+                    src_bytes is None
+                    or hashlib.sha256(src_bytes).hexdigest() != info.get("hash")
+                ):
+                    raise DataIntegrityError(
+                        "Word project source bytes failed integrity check during preflight."
+                    )
+                for iv in con.execute(
+                    "SELECT id FROM interviews WHERE document=? ORDER BY id", (doc_id,)
+                ).fetchall():
+                    iv_id = iv["id"]
+                    for r in con.execute(
+                        "SELECT rev, spec FROM revisions WHERE project=? ORDER BY rev",
+                        (iv_id,),
+                    ).fetchall():
+                        rev_num = r["rev"]
+                        spec_str = crypto.decrypt_json_str(
+                            storage.ctx_revision(lib, iv_id, rev_num, "spec"),
+                            r["spec"],
+                        )
+                        suite_row = con.execute(
+                            "SELECT cases FROM suites WHERE project=? AND rev=?",
+                            (iv_id, rev_num),
+                        ).fetchone()
+                        suite_cases = (
+                            crypto.decrypt_json(
+                                storage.ctx_suite(lib, iv_id, rev_num),
+                                suite_row["cases"],
+                            )
+                            if suite_row is not None
+                            else None
+                        )
+                        if _word_revision_matches_source(spec_str, info, suite_cases):
+                            to_verify += 1
+                        else:
+                            unavailable += 1
+            return {
+                "status": "preflight",
+                "backend": "postgres" if hosted_mode else "sqlite",
+                "library_id": lib,
+                "already_upgraded": False,
+                "target_schema_version": storage.SCHEMA_VERSION,
+                "word_documents": word_docs,
+                "pdf_documents": pdf_docs,
+                "word_revisions_to_verify": to_verify,
+                "word_revisions_unavailable": unavailable,
+                "word_revisions_already_linked": 0,
+            }
+        finally:
+            close_fn()
+
+    # Apply upgrade inside a single atomic transaction (including DDL).
+    if not hosted_mode:
+        assert home is not None
+        db_path = home / "studio.sqlite"
+        if not db_path.is_file():
+            raise FileNotFoundError(f"SQLite file not found: {db_path}")
+        con = sqlite3.connect(db_path, isolation_level=None)
+        con.row_factory = sqlite3.Row
+        try:
+            con.execute("PRAGMA foreign_keys=ON")
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                state = _schema_upgrade_state(con, is_postgres=False)
+                crypto = storage.open_library(
+                    con,
+                    home=home,
+                    hosted_mode=False,
+                    provider=provider,
+                    trust=trust,
+                )
+                was_upgraded = state == "v5"
+                if was_upgraded:
+                    wh = _verify_word_history_completeness(
+                        con, crypto, is_postgres=False
+                    )
+                    counts = {
+                        "word_documents": wh["word_documents"],
+                        "pdf_documents": wh["pdf_documents"],
+                        "word_sources_created": 0,
+                        "word_revisions_verified": 0,
+                        "word_revisions_unavailable": 0,
+                        "word_revisions_already_linked": wh[
+                            "word_revisions_already_linked"
+                        ],
+                    }
+                    con.execute("ROLLBACK")
+                else:
+                    for stmt in storage.SQLITE_WORD_HISTORY_DDL.split(";"):
+                        s = stmt.strip()
+                        if s:
+                            con.execute(s)
+                    counts = _backfill_word_history_in_tx(
+                        con, crypto, is_postgres=False
+                    )
+                    con.execute(f"PRAGMA user_version={storage.SCHEMA_VERSION}")
+                    con.execute("COMMIT")
+            except Exception:
+                try:
+                    con.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            lib = crypto.library_id
+        finally:
+            con.close()
+    else:
+        assert postgres_dsn is not None
+        with _connect_postgres(postgres_dsn) as raw_conn, raw_conn.transaction():
+            con = hosted.Connection(raw_conn)
+            con.execute("SELECT pg_advisory_xact_lock(18356242)")
+            state = _schema_upgrade_state(con, is_postgres=True)
+            crypto = storage.open_library(
+                con,
+                home=None,
+                hosted_mode=True,
+                provider=provider,
+                trust=trust,
+            )
+            was_upgraded = state == "v5"
+            if was_upgraded:
+                wh = _verify_word_history_completeness(con, crypto, is_postgres=True)
+                counts = {
+                    "word_documents": wh["word_documents"],
+                    "pdf_documents": wh["pdf_documents"],
+                    "word_sources_created": 0,
+                    "word_revisions_verified": 0,
+                    "word_revisions_unavailable": 0,
+                    "word_revisions_already_linked": wh[
+                        "word_revisions_already_linked"
+                    ],
+                }
+            else:
+                raw_conn.execute(storage.POSTGRES_WORD_HISTORY_DDL)
+                counts = _backfill_word_history_in_tx(con, crypto, is_postgres=True)
+            lib = crypto.library_id
+
+    verified = verify_encrypted_library(
+        home=home if not hosted_mode else None,
+        postgres_dsn=postgres_dsn,
+        provider=provider,
+        trust=trust,
+    )
+    changed = not was_upgraded
+    return {
+        "status": "upgraded" if changed else "already_upgraded",
+        "backend": "postgres" if hosted_mode else "sqlite",
+        "library_id": lib,
+        "schema_version": storage.SCHEMA_VERSION,
+        "counts": counts,
+        "verified_counts": verified["counts"],
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint (credentials resolved strictly from env vars or 0600 files)
 # ---------------------------------------------------------------------------
 
@@ -2540,6 +3189,19 @@ def main(argv: list[str] | None = None) -> int:
     p_imp.add_argument("--postgres-file", type=Path)
     p_imp.add_argument("--passphrase-stdin", action="store_true")
 
+    p_upg = sub.add_parser(
+        "upgrade-schema",
+        help="Explicitly upgrade an encrypted v4 library to v5 Word revision history",
+    )
+    p_upg.add_argument("--home", type=Path)
+    p_upg.add_argument("--postgres-env")
+    p_upg.add_argument("--postgres-file", type=Path)
+    p_upg.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read-only preflight check without modifying the database",
+    )
+
     args = parser.parse_args(argv)
     try:
         if args.command == "init":
@@ -2621,6 +3283,13 @@ def main(argv: list[str] | None = None) -> int:
                 passphrase=passphrase,
                 home=args.home,
                 postgres_dsn=pg,
+            )
+        elif args.command == "upgrade-schema":
+            pg = _resolve_postgres_dsn(args.postgres_env, args.postgres_file, "postgres")
+            result = upgrade_word_history_schema(
+                home=args.home,
+                postgres_dsn=pg,
+                dry_run=args.dry_run,
             )
         else:
             raise SystemExit(2)

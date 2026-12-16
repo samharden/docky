@@ -1,8 +1,10 @@
 # Docky
 
-Turn blank PDFs, scans and photos into reusable interviews. Create a packet, share it through one invitation and review completed documents in the studio. Docky runs locally with SQLite or on Vercel with Postgres. No Docker or API key is required.
+Built with coding assistance from **OpenAI Codex** and **Google Gemini**. [Acknowledgments](#acknowledgments)
 
-[Start locally](#start-locally) · [Owner sign-in](#owner-sign-in) · [Deploy to Vercel](docs/VERCEL.md) · [Encryption guide](docs/ENCRYPTION_OPS.md) · [Security review](SECURITY.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
+Turn Word templates, blank PDFs, scans and photos into reusable interviews. Create a packet, share it through one invitation and review completed documents in the studio. Docky runs locally with SQLite or on Vercel with Postgres. No Docker or API key is required. You can also [create Word templates](#word-templates) and [exchange simple PDF interviews with docassemble](#docassemble-packages).
+
+[Start locally](#start-locally) · [Owner sign-in](#owner-sign-in) · [Word editor & field rules](docs/WORD_EDITOR.md) · [Deploy to Vercel](docs/VERCEL.md) · [Encryption guide](docs/ENCRYPTION_OPS.md) · [Security review](SECURITY.md) · [MIT license](LICENSE) · [Blank fixture credits](#fixture-provenance)
 
 ![Docky project library](docs/library.png)
 
@@ -15,7 +17,15 @@ Turn blank PDFs, scans and photos into reusable interviews. Create a packet, sha
 
 ## Branching and organization
 
-Use **Map fields → Edit mapping → Show this question** to select a controlling answer. Use checked or unchecked for boxes. Other answers support has an answer, equals, does not equal or contains. Comparisons ignore case and surrounding spaces. A blank answer does not satisfy a negative comparison. Nested rules are supported. Hidden answers are cleared and hidden required fields are skipped. Circular rules cannot be saved. Use native Docky packages for advanced conditions.
+Use **Map fields → Edit mapping → Show this question** to select a controlling answer. Use checked or unchecked for boxes. Other answers support has an answer, equals, does not equal or contains. Comparisons ignore case and surrounding spaces. Date visibility and conditional default comparisons normalize valid `YYYY-MM-DD` and `MM/DD/YYYY` calendar dates to ISO keys (with deterministic ISO `contains` checks and no rollover), while displaying valid dates as `MM/DD/YYYY` in review and output. A blank answer does not satisfy a negative comparison. Nested rules and order-independent dependencies are supported through a shared browser rules module (`studio/portal/rules.mjs`) used by both Studio and the Recipient Portal, while the server independently validates visibility, requiredness, formats, options, and final values. Hidden answers are cleared and hidden required fields are skipped. Circular rules across visibility and default rules cannot be saved.
+
+For both **PDF** and **Word** interviews, **Edit mapping** (and the Word editor) also supports:
+
+- **Default values & today’s date**: set a static default for text, dropdown/preset, checkbox, or date fields, or check **Default to today’s date** on Date fields to prefill the interviewee’s local calendar date in Studio and the Recipient Portal.
+- **Conditional defaults**: add ordered rules that set a field’s default based on another question’s answer—supporting checkbox, text/choice, date (exact, before/after a date, and before/is/after today), and strictly validated number/currency (`=`, `≠`, `>`, `<`, `≥`, `≤`) comparisons. Rules evaluate dependencies before dependents regardless of question order, auto-update while untouched, respect manual overrides (including explicit clears and checkbox `false`) and saved drafts without rewriting stored dates, and reset on **New matter**. Incompatible static defaults, today settings, and text transforms are excluded from packet reuse and Jev duplicate suggestions.
+- **Automatic text transforms**: automatically format text, email, or dropdown/preset answers (such as County or Judicial Circuit lists) to **UPPERCASE**, **lowercase**, **Capitalize first letter**, or **Title Case (Each Word)** once in previews, Review answers, Word answer reuse, and generated PDF/DOCX files while validating raw option labels.
+
+See [docs/WORD_EDITOR.md](docs/WORD_EDITOR.md) for full details. Use native Docky packages for advanced conditions.
 
 ### Review an entire interview with Jev
 
@@ -73,7 +83,7 @@ Open [Docky](http://127.0.0.1:8123). Press Control-C in the terminal to stop. Fi
 - **Create a project.** Choose or drop one or more blank PDFs or Docky packages together. Each file gets a separate document and a main interview. The 12 MiB limit applies to each file. If a batch contains an invalid file, Docky keeps successful imports and lists the failures.
 - **Rename a project.** Use the pencil beside its name in the library or in **PDFs & interviews**. PDF display names and interview names also have pencils. Renaming leaves the source file, revision history, test results and approval unchanged.
 - **Delete a project.** Select the trash icon beside the project in the library. Check its name and counts before confirming. Deletion removes its saved layouts, PDFs, interviews, revisions, reports, suggestions and submissions from Docky. All associated magic links stop working. Downloaded files and anonymous usage totals remain. There is no undo.
-- **Add a PDF.** Open the project, choose **PDFs & interviews** or the folder in the header, then choose **Add PDFs**. You can also drop files onto the document list.
+- **Add a PDF.** Open the project, choose **PDFs & interviews** or the folder in the header, then choose **Add PDFs or Word files**. You can also drop files onto the document list.
 - **Create another interview.** Choose **New interview** on the relevant PDF. Start from its original fields or copy an existing mapping for that PDF. Copies get their own draft revision 1, with no answers, custom test scenarios, results or approvals. Built-in examples remain available for recognized forms. Give each interview for a PDF a distinct name.
 - **Switch interviews.** Select an interview under its PDF. Within one open project, the browser keeps separate in-progress answers and views for each interview. Leaving for the library or reloading clears those in-memory sessions. **New matter** clears only the current interview. Each interview generates and exports its own document. Sharing answers across a packet of PDFs is outside this release.
 
@@ -109,18 +119,18 @@ Open an interview, resolve mapping blockers and choose **Share**. The pilot allo
 - **Local test** works on the same computer. Choose **Create test link** and **Test in new tab**. This does not start a tunnel.
 - **Internet link** starts an optional [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) to an isolated recipient service on a separate loopback port. The cloudflared executable must be on PATH or at `.cache/cloudflared`. For a fresh installation on macOS, use `brew install cloudflared`. Quick Tunnels are temporary development connections. Form pages and answers travel through Cloudflare. Keep Docky running and the computer awake. Restarting the server ends those internet links. Never point a tunnel at the studio on port 8123.
 - Set an expiration from one hour to seven days. Optional notes are private to the editor. Copy the link while it is displayed. Anyone with the full URL can use the invitation. A single submission closes it. This provides no identity verification. Each invitation stays with the revision it was created for, even if you edit the questions afterward.
-- The recipient completes the interview, reviews the PDF, enters their name and selects **Submit form**. The name identifies the sender in the dashboard. It is self-reported and does not sign or modify the PDF. **Download my PDF** saves the same PDF sent to the creator. Download before leaving or refreshing the confirmation screen. The link stays closed. Choose **Save progress** to store answers and resume with the same link before expiry. Unsaved edits disappear on reload. Anyone holding this link can read saved responses. Submission and revocation clear the draft. Expired links cannot be reopened. Expired draft records are cleared when the owner opens the interview’s share list. In **Share → Links & submissions**, download the resulting PDF and inspect any layout warnings. Each submission is stored separately on this device. Revoke an unused link there, or use **Stop internet sharing** to revoke every active internet link across the studio. After the last submission, automatic shutdown allows up to about two minutes for the PDF to transfer.
+- The recipient completes the interview, reviews the filled document, enters their name and selects **Submit form**. The name identifies the sender in the dashboard. It is self-reported and does not sign or modify the document. **Download my PDF** or **Download my Word document** saves the same file sent to the creator. Download before leaving or refreshing the confirmation screen. The link stays closed. Choose **Save progress** to store answers and resume with the same link before expiry. Unsaved edits disappear on reload. Anyone holding this link can read saved responses. Submission and revocation clear the draft. Expired links cannot be reopened. Expired draft records are cleared when the owner opens the interview’s share list. In **Share → Links & submissions**, download the resulting file and inspect any layout warnings. Each submission is stored separately on this device. Revoke an unused link there, or use **Stop internet sharing** to revoke every active internet link across the studio. After the last submission, automatic shutdown allows up to about two minutes for the document to transfer.
 - Automated tests use a separate database, a loopback recipient server and a simulated tunnel. Live internet access was left untested. The local studio requires owner sign-in and encrypts stored documents and answers at the application layer (see [docs/ENCRYPTION_OPS.md](docs/ENCRYPTION_OPS.md)), but server-side encryption does not authenticate recipients or replace full security readiness. This remains a demonstration pilot, unsuitable for confidential client forms.
 
 [Share dialog](docs/share.png) · [Recipient on mobile](docs/recipient.png)
 
 ## Submissions
 
-Open [Submissions](http://127.0.0.1:8123/#submissions) in the library to see completed magic-link forms across projects. Each row shows the submitter, any private invitation note, project, document, interview, revision, local submission date and time, and any layout warnings. Older submissions show **Name not recorded**. Choose **PDF** to download the saved document.
+Open [Submissions](http://127.0.0.1:8123/#submissions) in the library to see completed magic-link forms across projects. Each row shows the submitter, any private invitation note, project, document, interview, revision, local submission date and time, and any layout warnings. Older submissions show **Name not recorded**. Choose **PDF** or **DOCX** to download the saved document.
 
 Search by name, form or note, filter by project, or switch the sort order. The list refreshes every 15 seconds while visible. You can also refresh it manually. Deleting a project removes its submissions. The recipient service has no access to this dashboard.
 
-Choose **Review** to inspect pages, save corrected answers and download the original or corrected PDF. For submissions received before answer storage was introduced, only the PDF exists. **Request changes** creates a new 24-hour link on the same interview revision. It contains your instructions and the latest saved answers if available. Copy the URL and send it to the intended recipient yourself. A newer request, a correction or approval cancels an outstanding request. A resubmission creates a separate record and locks its predecessor as revised. **Approve submission** locks a completed record. Template approval remains separate.
+Choose **Review** to inspect pages, save corrected answers and download the original or corrected document. For submissions received before answer storage was introduced, only the PDF exists. **Request changes** creates a new 24-hour link on the same interview revision. It contains your instructions and the latest saved answers if available. Copy the URL and send it to the intended recipient yourself. A newer request, a correction or approval cancels an outstanding request. A resubmission creates a separate record and locks its predecessor as revised. **Approve submission** locks a completed record. Template approval remains separate.
 
 ## Smart mapping
 
@@ -163,7 +173,7 @@ Try **Favorite fruits** for an unrelated four-field interview. For another blank
 
 Native support includes single-line text, simple checkboxes, repeated locations for the same AcroForm field, and paired choices with distinct export states. The mapper counts logical fields once and shows every location. Select **Review flagged questions** to check inferred roles and labels before interviewing. Digital signature fields are reserved for manual signing. Some PDFs use Yes and No internally for printed Male and Female choices. Docky proposes those labels when it detects them beside the corresponding boxes and requires review.
 
-Different fields with identical fully qualified names, ambiguous choice groups, rotated native widgets, protected files, forms with defaults or actions, and some unusual fonts are unsupported or rejected. Unsupported fields need a decision. Flat files open the field placement editor. DOCX, shared accounts and permanent hosting are outside this pilot.
+Different fields with identical fully qualified names, ambiguous choice groups, rotated native widgets, protected files, forms with defaults or actions, and some unusual fonts are unsupported or rejected. Unsupported fields need a decision. Flat files open the field placement editor. Word templates use the same interview editor with a flowing text preview. Shared accounts and permanent hosting are outside this pilot.
 
 ## Verification
 
@@ -171,7 +181,8 @@ Tested on Apple silicon macOS with uv 0.13.13, Python 3.12.3, FastAPI 0.168.0, p
 
 ```sh
 UV_CACHE_DIR="$PWD/.cache/uv" uv sync --frozen
-.venv/bin/ruff check studio tests
+.venv/bin/ruff check studio tests app.py
+node --test web/tests/interview-rules.test.mjs
 .venv/bin/python -m pytest -q
 .venv/bin/python -m studio.doctor
 npm --prefix web run build
@@ -180,7 +191,7 @@ npm --prefix web test
 
 The browser suite requires Google Chrome and a free port 8124. It starts an isolated local server with a temporary library and a random test password. It never uses your owner login.
 
-Backend tests cover packet assembly, branching, saved drafts, review, submission history, recipient downloads, placement revisions, multiline rendering, whole-page AI review, deletion, form placement, scans, photos, link scope, expiration, revocation, concurrent submissions, key handling, request privacy, response validation, caching, answer formats, stale output, repair, form classification, approval invalidation, hidden answers, layout stress, independent custom cases, draft preview parity with saved output, and reimport of both example packages into empty SQLite stores. Browser tests cover the submissions dashboard, PDF download parity, field type changes, multiline interviews, project deletion, court form placement, simulated visual lookup, scan-to-PDF submission, field drawing and resizing, simulated Jev analysis, retries, offline suggestions, project management, independent interviews, upload, generated PDF inspection, repair, editing, export, and a 390 × 844 viewport. This is a browser emulation on a Mac.
+Backend tests cover packet assembly, branching, default values, today’s-date defaults, conditional default rules, automatic text transforms, Word DOCX round-trip and in-place vs. named-copy revisions, saved drafts, review, submission history, recipient downloads, placement revisions, multiline rendering, whole-page AI review, deletion, form placement, scans, photos, link scope, expiration, revocation, concurrent submissions, key handling, request privacy, response validation, caching, answer formats, stale output, repair, form classification, approval invalidation, hidden answers, layout stress, independent custom cases, draft preview parity with saved output, and reimport of both example packages into empty SQLite stores. Browser tests cover the split-screen Word editor (formatting, open-source fonts, interactive page ruler, Tab/Backspace indentation, drag-and-drop field reordering, multiple-choice field creation, Save vs. Save as copy, default values, conditional default rules, and text transforms across Studio and the Recipient Portal), submissions dashboard, PDF download parity, field type changes, multiline interviews, project deletion, court form placement, simulated visual lookup, scan-to-PDF submission, field drawing and resizing, simulated Jev analysis, retries, offline suggestions, project management, independent interviews, upload, generated PDF inspection, repair, editing, export, and a 390 × 844 viewport. This is a browser emulation on a Mac.
 
 The PDF worker fills using pypdf. It reopens the bytes, checks stored field values and checkbox appearance states, and uses PDFium to compare populated widget crops with the original. The independent expected values for both built-in examples live in [scenarios.py](studio/scenarios.py). A visible pixel change cannot prove every character rendered. Overflow checks use approximate Helvetica widths and field limits. Inspect the actual pages for clipping and missing glyphs.
 
@@ -192,21 +203,85 @@ The grouped-field regression uses a synthetic PDF assembled from blank fixture w
 
 **Next case to address** — separate field objects sharing an identical fully qualified name require manual disambiguation. The importer rejects them to avoid assigning answers to unrelated fields.
 
-## Optional docassemble draft
+## Word templates
 
-For forms without grouped choices, expand **Experimental docassemble export** after local approval. Forms with grouped choices use the native Docky ZIP only. This separate source ZIP targets docassemble.base 1.10.21. It emits native YAML and the blank template, with a restricted label character set. Its interview uses a single question screen. The local UI, approval state, tests and overflow checks are not part of that interview. The generated example passed YAML and TOML parsing and a wheel build. To repeat with an exported ZIP from this app, extract it into a new directory and run `uv build <directory> --wheel`. Inspect the wheel with `unzip -l <wheel>`.
+### Write, edit and send a Word interview
+
+![Word mapping with one answer linked to two placeholders](docs/word-map.png)
+
+1. In **My projects → Word templates**, choose **Blank document**, **Appointment letter example**, or **Open .docx** (you can also drop a single `.docx` onto **My projects**). Docky opens the split-screen **Edit document** workspace directly on the white page before requiring fields—a blank draft can start in memory with zero questions.
+2. Click anywhere on the page to write. Use the toolbar above the paper for **Undo/Redo**, **Paragraph / Heading 1 / Heading 2**, **Font** (ten bundled open-source fonts including Google Material Design’s Roboto, Roboto Serif, Roboto Slab and Roboto Mono alongside Source Serif 4, EB Garamond, Newsreader, Inter, Source Sans 3 and JetBrains Mono), **Font size** (10–24 pt), **Bold**, **Italic**, **Underline**, **Left / Center / Right alignment**, **Bulleted / Numbered lists**, **Insert field**, and the **Page ruler** toggle (plus keyboard shortcuts `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, `Ctrl/Cmd+B`, `Ctrl/Cmd+I`, `Ctrl/Cmd+U`, and `Ctrl/Cmd+Shift+F`). Press `Tab` / `Shift+Tab` (or `Backspace` at paragraph start) to indent/outdent paragraphs or insert inline tabs (`w:tab`). Drag or arrow-key the ruler handles above the paper to adjust left/right page margins and paragraph first-line, left, and right indents—all serialized directly into the saved DOCX (`w:pgMar`, `w:ind`, `w:rFonts`, `w:sz`). Zoom stays separate from saved formatting. See [docs/WORD_EDITOR.md](docs/WORD_EDITOR.md) for the complete reference.
+3. Choose **Insert field** to create a **New question** or **Reuse question** at the caret. Selecting words first suggests that text as the question label and replaces the selection when inserted. You can also type or paste valid `{{ full_name }}` placeholders directly. Pasted text is handled as plain text—raw HTML is never rendered and template expressions are rejected.
+4. Fields appear as indivisible inline purple tokens that you can drag to new positions in the document (with single-step Undo). Clicking a token selects its question on the right and highlights every linked occurrence; clicking a location (`#1`, `#2`) on the right scrolls to that instance. You can update the question label, answer type (Text, Date, Email, Phone, Currency, Number, or Multiple choice with custom options or built-in lists), optional text transform (**UPPERCASE**, **lowercase**, **Capitalize first letter**, or **Title Case**—also available for PDF fields in **Map fields → Edit mapping**), optional default value (including **Default to today’s date** on Date fields), required setting, or rename the placeholder across all occurrences while checking for collisions. Deleting the last occurrence of a field explains the impact and lets you undo, reinsert, or explicitly remove an unused question without silently discarding conditions, screening questions or interview-only choices.
+5. Give the project a name and choose **Continue to Map fields** to save the form once and move through **Edit document → Map fields → Interview → Tests → Export**. You can return to **Edit document** on any saved Word interview. While drafting an eligible, unshared interview, choose **Save** to append a recoverable revision with an immutable encrypted Word snapshot (keeping prior DOCX files, mappings, scenarios, reports, and outputs intact across restarts), or **Save as copy…** to name and create a separate draft in the same project. Use **Undo** or **Revision history** to download any historical DOCX or restore an earlier snapshot as a fresh draft. Once a document has any magic link (including expired or revoked), submission, approved revision, or sibling interview, Docky switches to **Save as copy…** and **Restore as copy…** so existing links, approvals, submissions and sibling interviews remain untouched. Reopening simple imported DOCX files preserves untouched paragraph formatting, tables, headers and footers. If an imported DOCX uses complex layout features that cannot be edited faithfully (such as merged/nested tables, embedded graphics, multi-column sections or hyperlinks), Docky explains why, keeps mapping, filling and downloads working on the untouched original, and locks any opt-in simplified editable copy to **Save as copy…** so the original remains byte-for-byte identical. Existing v4 encrypted libraries require a one-time `python -m studio.encrypt_cli upgrade-schema` before in-place Word saves are enabled (see [docs/ENCRYPTION_OPS.md](docs/ENCRYPTION_OPS.md)).
+6. In **Map fields**, refine groups, dropdown options, or visibility conditions. In **Interview**, enter fictional answers, check the formatted live preview, select **Review answers → Generate Word**, and download the sample DOCX. Inspect the final layout in Word or LibreOffice.
+7. Select **Share** and follow the [magic link instructions](#single-use-interview-links). Recipients can save progress, resume, review the filled text, submit once and select **Download my Word document**. Owners can review, download, correct and request revisions in **Submissions**, while the original DOCX stays available after corrections.
+8. Use **Tests** to compare two fictional scenarios with expected placeholder values. After review and approval, **Export Docky ZIP** packages the original DOCX and mapping for reuse. The PDF packet builder and experimental docassemble export remain PDF-only.
+
+### Quick fill
+
+Choose **Quick fill** in the **Word templates** dialog for a one-time browser-only interview without uploading or creating a project. **Save blank template** and **Download filled Word file** keep local copies. Closing the dialog clears the session. In a PDF interview, **Review answers → Use answers in a Word template** copies selected answers into a one-off Word document. This path uses [fflate](web/public/fflate-LICENSE.txt) in the browser.
+
+### Matching frontend and backend versions
+
+When running locally from source, rebuild the frontend bundle before restarting the Python server so both run the same version:
+
+```sh
+npm --prefix web run build
+./start
+```
+
+If an older backend process is still serving a newer frontend bundle (or an existing v4 library has not run `upgrade-schema`), Docky checks `/api/health` (`wordInterviews`, `wordEditor`, and `wordRevisionHistory`) before saving or restoring, preserves your draft in memory, and prompts you to restart with `./start` (or run `upgrade-schema`) and retry.
+
+### Limits and privacy
+
+Use up to 2,000 simple placeholders with 200 distinct names, each starting with an ASCII letter and using letters, digits or underscores, up to 80 characters, and up to 300,000 characters total. Keep each placeholder within one paragraph. Docky handles names split across styled text runs. Local Word uploads accept up to 8 MB and hosted project uploads accept up to 4 MB; expanded archives are limited to 24 MB. Use clean DOCX files without external links, embedded files, macros, custom XML, tracked changes, comments, content controls, Word field codes or text boxes. [Advanced DOCX expressions](https://docassemble.org/docs/documents.html) such as loops and template conditionals are unsupported. Use interview visibility rules to leave hidden answers blank.
+
+The document editor runs locally in the browser using [ProseMirror](https://prosemirror.net/) (`prosemirror-model`, `prosemirror-state`, `prosemirror-view`, `prosemirror-transform`, `prosemirror-history`, `prosemirror-commands`, `prosemirror-keymap`, `prosemirror-schema-list`, MIT-licensed) and self-hosted [Fontsource](https://fontsource.org/) open-source variable fonts (`@fontsource-variable/roboto`, `@fontsource-variable/roboto-serif`, `@fontsource-variable/roboto-slab`, `@fontsource-variable/roboto-mono`, `@fontsource-variable/source-serif-4`, `@fontsource-variable/eb-garamond`, `@fontsource-variable/newsreader`, `@fontsource-variable/inter`, `@fontsource-variable/source-sans-3`, `@fontsource-variable/jetbrains-mono`, Apache 2.0 / SIL OFL 1.1, pinned in `web/package.json`) and never calls Jev or any external editing or font service. Saving stores the source, mappings and outputs in the same encrypted library as PDFs. DOCX downloads include template resources and document properties that the preview does not show. Remove private metadata from originals before uploading. Downloaded files are unencrypted. Use fictional data only.
+
+## Docassemble packages
+
+### Import a PDF interview
+
+Choose **My projects → Choose files** or **Add PDFs or Word files** in a project and select a trusted source ZIP. Include a single YAML file in `data/questions/` and its blank AcroForm in the corresponding `data/templates/`. An enclosing repository folder and `docassemble/<module>/` are fine. The upload limits for PDFs also apply to ZIPs.
+
+Docky translates static fields, simple choices, yes/no controls, direct checkbox visibility rules and explicit PDF mappings. It never installs the package or executes its Python or template expressions. An interview with code blocks, includes, complex expressions, multiple interviews or multiple attachments needs manual conversion. Only the interview and its referenced PDF are imported. New questions require review. Resolve any unmapped destinations and run fresh tests before approving.
+
+Example for a blank PDF containing a field named `Full Name`
+
+```yaml
+mandatory: true
+question: Contact information
+fields:
+  - Full legal name: full_name
+---
+mandatory: true
+question: Your draft
+attachment:
+  name: Draft
+  filename: draft
+  pdf template file: form.pdf
+  fields:
+    Full Name: ${ full_name }
+```
+
+### Export an approved PDF interview
+
+In **Export**, for forms without grouped choices or standalone choice questions, expand **Experimental docassemble export** after local approval. Forms with grouped choices use the native Docky ZIP only. This separate source ZIP targets docassemble.base 1.10.21. It emits native YAML and the blank template, with a restricted label character set. Its interview uses a single question screen. The local UI, approval state, tests and overflow checks are not part of that interview. The generated example passed YAML and TOML parsing and a wheel build. To repeat with an exported ZIP from this app, extract it into a new directory and run `uv build <directory> --wheel`. Inspect the wheel with `unzip -l <wheel>`.
+
+Reimporting a draft creates a new interview. Section layout, original formatting rules, packet boundaries, intentional blank reasons and approvals do not round-trip. Use the native Docky package to preserve the authoring specification. See the [docassemble attachment reference](https://docassemble.org/docs/documents.html).
 
 **Live docassemble installation, browser sessions, Weaver integration and runtime equivalence remain unverified.** Do not promote this experimental package on the strength of local test results.
 
 ## Storage and boundaries
 
-In local mode, SQLite in `.local/studio.sqlite` stores saved drafts, submitted answers, corrections, review decisions, imported PDFs, saved layouts, invitation hashes, submitter names, submission times, submitted PDFs, mapping history, test data, review names, reports and generated PDFs. Sensitive content is encrypted at rest with per-field AES-256-GCM envelope encryption using wrapping keys stored in macOS Keychain (or a configured external secret provider on other platforms; see [docs/ENCRYPTION_OPS.md](docs/ENCRYPTION_OPS.md)). Existing unencrypted libraries are never migrated automatically at startup — run `python -m studio.encrypt_cli migrate` first. The latest output per revision and kind is retained. New matter clears the UI and always starts from the blank source. It does not securely erase previously generated files. Exported Docky ZIPs and downloaded PDFs contain no encryption keys and remain readable outside Docky; reusable template ZIPs include only the blank source and automation metadata. Never use prior matters as source PDFs or include identifying data in author labels.
+In local mode, SQLite in `.local/studio.sqlite` stores saved drafts, submitted answers, corrections, review decisions, imported PDFs and Word templates, saved layouts, invitation hashes, submitter names, submission times, submitted files, mapping history, test data, review names, reports and generated documents. Sensitive content is encrypted at rest with per-field AES-256-GCM envelope encryption using wrapping keys stored in macOS Keychain (or a configured external secret provider on other platforms; see [docs/ENCRYPTION_OPS.md](docs/ENCRYPTION_OPS.md)). Existing unencrypted libraries are never migrated automatically at startup — run `python -m studio.encrypt_cli migrate` first. The latest output per revision and kind is retained. New matter clears the UI and always starts from the blank source. It does not securely erase previously generated files. Exported Docky ZIPs and downloaded documents contain no encryption keys and remain readable outside Docky; reusable template ZIPs include only the blank source and automation metadata. Never use prior matters as source PDFs or include identifying data in author labels.
 
 Local mode has one owner account. Server-side encryption at rest does not provide secure deletion, multiuser isolation, or protection against a compromised unlocked OS account or leaked invitation links. Keep it on loopback. See the [hosted setup](docs/VERCEL.md) and [encryption operations guide](docs/ENCRYPTION_OPS.md) for Vercel storage, `DOCKY_MASTER_KEY` configuration, recovery, and key rotation. Processing uses a separate worker process with a 25-second timeout and a 12 MiB file cap, 40 pages and 500 widgets. This is not a security sandbox. Only open trusted public blank forms and trusted Docky packages.
 
 ## Acknowledgments
 
-Built with AI coding assistance from Google Gemini and OpenAI Codex.
+OpenAI Codex and Google Gemini assisted with implementation, testing and documentation. The project is distributed under the [MIT license](LICENSE).
 
 ## License
 

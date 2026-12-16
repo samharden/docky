@@ -1,3 +1,5 @@
+import { WordTemplate, type WordDraft } from "./WordTemplate";
+import { WordDraftStudio } from "./WordStudio";
 import { SignOut, OwnerGate } from "./OwnerGate";
 import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -36,6 +38,8 @@ import "@fontsource-variable/newsreader/index.css";
 import "./style.css";
 
 function App() {
+  const [word, setWord] = useState<{ file?: File }>();
+  const [wordDraft, setWordDraft] = useState<WordDraft>();
   const [submissions, setSubmissions] = useState(
     location.hash === "#submissions",
   );
@@ -73,6 +77,7 @@ function App() {
     }
   }
   function go(p?: Project, inbox = false) {
+    setWordDraft(undefined);
     setSubmissions(inbox);
     if (!p || p.workspace !== project?.workspace) sessions.current.clear();
     setManager(undefined);
@@ -121,6 +126,7 @@ function App() {
               ...item,
               name: w.name,
               documents: w.documents.length,
+              words: w.documents.filter((d) => d.word).length,
               interviews: w.documents.reduce(
                 (n, d) => n + d.interviews.length,
                 0,
@@ -141,6 +147,15 @@ function App() {
     }
   }
   function upload(input: File[] | string) {
+    if (Array.isArray(input) && input.some((f) => /\.docx$/i.test(f.name))) {
+      if (input.length > 1)
+        setError("Open one Word template at a time, separately from PDFs.");
+      else {
+        setError("");
+        setWord({ file: input[0] });
+      }
+      return;
+    }
     run("Reading document fields", async () => {
       const files =
         typeof input === "string"
@@ -172,14 +187,31 @@ function App() {
   );
   return (
     <>
+      {word && (
+        <WordTemplate
+          initial={word.file}
+          hosted={hosted}
+          close={() => setWord(undefined)}
+          openEditor={(draft) => {
+            setWord(undefined);
+            setWordDraft(draft);
+          }}
+          save={async (blank) => {
+            const { first } = await uploadFiles([blank]);
+            setWord(undefined);
+            go(first);
+          }}
+        />
+      )}
       {ai && <AISettings close={() => setAI(false)} />}
       {deleting && (
         <Modal title="Delete project?" close={() => setDeleting(undefined)}>
           <div className="ai-body">
             <p>
               Deleting <strong>{deleting.name}</strong> permanently removes{" "}
-              {deleting.documents} PDF{deleting.documents === 1 ? "" : "s"} and{" "}
-              {deleting.interviews} interview
+              {deleting.documents} {deleting.words ? "document" : "PDF"}
+              {deleting.documents === 1 ? "" : "s"} and {deleting.interviews}{" "}
+              interview
               {deleting.interviews === 1 ? "" : "s"} from Docky, including
               revisions, generated files and submitted forms.
             </p>
@@ -244,7 +276,20 @@ function App() {
           </button>
         </div>
       )}
-      {project ? (
+      {wordDraft ? (
+        <WordDraftStudio
+          draft={wordDraft}
+          brand={brand}
+          onSaved={(saved) => {
+            setWordDraft(undefined);
+            go(saved);
+          }}
+          onCancel={() => {
+            setWordDraft(undefined);
+            go();
+          }}
+        />
+      ) : project ? (
         <Studio
           key={project.id}
           initial={project}
@@ -331,15 +376,15 @@ function App() {
             <main className="shell library">
               <h1>My projects</h1>
               <p>
-                Turn PDFs and scans into reusable interviews and test the
-                documents they produce.
+                Turn PDFs, Word templates and scans into reusable interviews and
+                test the documents they produce.
               </p>
               <input
                 hidden
                 ref={file}
                 type="file"
                 multiple
-                accept=".pdf,.jpg,.jpeg,.png,.zip"
+                accept=".pdf,.jpg,.jpeg,.png,.zip,.docx"
                 onChange={(e) => {
                   if (e.target.files?.length)
                     upload(Array.from(e.target.files));
@@ -362,7 +407,10 @@ function App() {
               >
                 <div>
                   <h2>Start a new project</h2>
-                  <p>Drop blank forms, scans or Docky packages here.</p>
+                  <p>
+                    Drop a PDF, scan, Word template, Docky ZIP or docassemble
+                    ZIP here.
+                  </p>
                   <div className="row">
                     <button
                       className="primary"
@@ -370,8 +418,16 @@ function App() {
                     >
                       <UploadCloud /> Choose files
                     </button>
+                    <button onClick={() => setWord({})}>
+                      <FileText />
+                      Word templates
+                    </button>
+                  </div>
+                  <div>
                     <small>
-                      PDF, JPG, PNG or ZIP · up to {hosted ? 4 : 12} MB each
+                      Forms and ZIPs up to {hosted ? 4 : 12} MB · DOCX up to{" "}
+                      {hosted ? 4 : 8}
+                      MB
                     </small>
                   </div>
                 </div>
@@ -399,7 +455,12 @@ function App() {
                           <span className="grow">
                             {item.name}
                             <small>
-                              {item.documents} PDF
+                              {item.documents}{" "}
+                              {item.words === item.documents
+                                ? "Word template"
+                                : item.words
+                                  ? "document"
+                                  : "PDF"}
                               {item.documents === 1 ? "" : "s"} ·{" "}
                               {item.interviews} interview
                               {item.interviews === 1 ? "" : "s"} ·{" "}

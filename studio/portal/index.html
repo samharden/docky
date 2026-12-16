@@ -6,7 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <title>Complete your form · Docky</title>
     <link rel="stylesheet" href="./form.css" />
-    <script defer src="./form.js"></script>
+    <script type="module" src="./form.js"></script>
   </head>
   <body>
     <header>
@@ -37,6 +37,7 @@
         </div>
         <p id="status" role="status"></p>
         <img id="preview" alt="Filled document preview" hidden />
+        <div id="word-preview" hidden></div>
         <div id="summary"></div>
         <form id="submit-form" autocomplete="off">
           <label for="submitter">Your name *</label>
@@ -49,7 +50,7 @@
           />
           <small id="name-note"
             >This tells the creator who submitted the form. It won’t add a name
-            or signature to the PDF.</small
+            or signature to the document.</small
           >
           <p>
             Check every page before sending. After you submit, the link closes
@@ -63,7 +64,7 @@
       <section id="receipt" hidden>
         <h2>Keep a copy</h2>
         <p>
-          Download your completed PDF before closing or refreshing this page.
+          Download your completed document before closing or refreshing this page.
           The link can only be used once.
         </p>
         <a id="download" class="primary" download="completed-form.pdf"

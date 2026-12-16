@@ -6,10 +6,12 @@ import importlib.metadata
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 import zipfile
+from collections import OrderedDict
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -17,7 +19,7 @@ from threading import Lock
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException, Request, Response, UploadFile
+from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ConfigDict, Field, ValidationError
@@ -26,24 +28,34 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from . import auth, hosted, jev, keystore, packets, presets, sharing, storage
 from .compat import package
-from .crypto import CryptoError, KeyMismatchError
+from .crypto import CryptoError, DataIntegrityError, KeyMismatchError
 from .model import (
     FL,
     FRUIT,
     Binding,
     Spec,
     Strict,
+    WordAuthorMeta,
     placed_spec,
     placement_order,
     propose,
+    reconcile_word_spec,
     resolve,
 )
 from .scenarios import scenarios
+from .word import EDIT_CHECK_VERSION as WORD_EDIT_CHECK_VERSION
+from .word import MIME as WORD_MIME
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path(os.getenv("DOCKY_HOME", ROOT / ".local"))
 LIMIT = 4_000_000 if hosted.HOSTED else 12 * 1024**2
 VERSION = "0.1.0"
+_SERVER_BOOT_ID = uuid4().hex
+_WORD_SAVE_OPS_LOCK = Lock()
+_WORD_SAVE_OPS: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+_WORD_SAVE_OPS_MAX = 256
+_WORD_SAVE_OPS_EVICTED = False
+_OP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 if not hosted.HOSTED:
     app.add_middleware(
@@ -218,15 +230,150 @@ def worker(op, data, **kwargs):
         )
         value = json.loads(result.stdout)
     except (subprocess.SubprocessError, ValueError):
-        raise HTTPException(422, "PDF worker failed or timed out.")
+        raise HTTPException(422, "Document worker failed or timed out.")
     if "error" in value:
         raise HTTPException(422, value["error"])
     if hosted.HOSTED and len(value.get("pdf", "")) > 5_800_000:
         raise HTTPException(
             413,
-            "The generated PDF is too large for hosted delivery. Reduce the source size.",
+            "The generated document is too large for hosted delivery. Reduce the source size.",
         )
     return value
+
+
+def _word_history_enabled(con) -> bool:
+    return storage.has_word_history_schema(con, is_postgres=hosted.HOSTED)
+
+
+def _create_word_source(con, active, document_id: str, info: dict, data: bytes) -> str:
+    if hashlib.sha256(data).hexdigest() != info.get("hash"):
+        raise DataIntegrityError("Word source bytes do not match inspected hash.")
+    lib = active.library_id
+    vid = uuid4().hex
+    enc_info = active.encrypt_json(
+        storage.ctx_word_source(lib, document_id, vid, "info"), info
+    )
+    enc_source = active.encrypt_bytes(
+        storage.ctx_word_source(lib, document_id, vid, "source"), data
+    )
+    con.execute(
+        "INSERT INTO word_sources(id,document,info,source) VALUES(?,?,?,?)",
+        (vid, document_id, enc_info, enc_source),
+    )
+    return vid
+
+
+def _create_revision(
+    con,
+    active,
+    pid: str,
+    rev: int,
+    spec_json: str,
+    *,
+    document_id: str,
+    is_word: bool,
+    source_version: str | None = None,
+) -> None:
+    lib = active.library_id
+    enc_spec = active.encrypt_json_str(
+        storage.ctx_revision(lib, pid, rev, "spec"), spec_json
+    )
+    con.execute(
+        "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
+        (pid, rev, enc_spec),
+    )
+    if is_word and _word_history_enabled(con):
+        if not source_version:
+            raise DataIntegrityError("Word revision requires a verified source version.")
+        con.execute(
+            "INSERT INTO revision_sources(project,rev,document,source_version,status) VALUES(?,?,?,?,?)",
+            (pid, rev, document_id, source_version, "available"),
+        )
+
+
+def _resolve_current_word_source_version(
+    con, active, document_id: str, expected_hash: str
+) -> str:
+    lib = active.library_id
+    rows = con.execute(
+        "SELECT id, info FROM word_sources WHERE document=? ORDER BY created DESC, id DESC",
+        (document_id,),
+    ).fetchall()
+    for r in rows:
+        ws_info = active.decrypt_json(
+            storage.ctx_word_source(lib, document_id, r["id"], "info"), r["info"]
+        )
+        if isinstance(ws_info, dict) and ws_info.get("hash") == expected_hash:
+            return r["id"]
+    raise DataIntegrityError("Word document is missing its current source version.")
+
+
+def _resolve_word_revision_source(
+    con,
+    active,
+    row: dict,
+    *,
+    include_info: bool,
+    include_source: bool,
+) -> None:
+    lib = active.library_id
+    rs = con.execute(
+        "SELECT document, source_version, status FROM revision_sources WHERE project=? AND rev=?",
+        (row["id"], row["rev"]),
+    ).fetchone()
+    if rs is None:
+        raise DataIntegrityError("Word revision is missing its source version reference.")
+    if rs["document"] != row["document"]:
+        raise DataIntegrityError("Word revision source ownership mismatch.")
+    row["source_status"] = rs["status"]
+    row["source_version"] = rs["source_version"]
+    if rs["status"] == "unavailable" or rs["source_version"] is None:
+        if include_info or include_source:
+            raise HTTPException(
+                409,
+                "The original Word file for this legacy revision is unavailable.",
+            )
+        return
+    if rs["status"] != "available":
+        raise DataIntegrityError("Invalid Word revision source status.")
+    ws_cols = ["id", "document"]
+    if include_info or include_source:
+        ws_cols.append("info")
+    if include_source:
+        ws_cols.append("source")
+    ws = con.execute(
+        f"SELECT {', '.join(ws_cols)} FROM word_sources WHERE id=?",
+        (rs["source_version"],),
+    ).fetchone()
+    if ws is None:
+        raise DataIntegrityError("Referenced Word source version is missing.")
+    if ws["document"] != row["document"]:
+        raise DataIntegrityError("Referenced Word source belongs to another document.")
+    info_obj = None
+    if include_info or include_source:
+        info_str = active.decrypt_json_str(
+            storage.ctx_word_source(lib, row["document"], ws["id"], "info"),
+            ws["info"],
+        )
+        if info_str is None:
+            raise DataIntegrityError("Word source metadata is missing.")
+        try:
+            info_obj = json.loads(info_str)
+        except ValueError as exc:
+            raise DataIntegrityError("Word source metadata is malformed.") from exc
+        if not isinstance(info_obj, dict) or not info_obj.get("word"):
+            raise DataIntegrityError("Word source metadata is invalid.")
+        row["info"] = info_str
+    if include_source:
+        src_bytes = active.decrypt_bytes(
+            storage.ctx_word_source(lib, row["document"], ws["id"], "source"),
+            ws["source"],
+        )
+        if src_bytes is None:
+            raise DataIntegrityError("Word source bytes are missing.")
+        if hashlib.sha256(src_bytes).hexdigest() != info_obj.get("hash"):
+            raise DataIntegrityError("Word source bytes failed integrity check.")
+        row["source"] = src_bytes
 
 
 def get(
@@ -291,14 +438,28 @@ def get(
         row["document_name"] = active.decrypt_text(
             storage.ctx_project(lib, row["document"], "name"), row["document_name"]
         )
-    if include_info:
-        row["info"] = active.decrypt_json_str(
-            storage.ctx_project(lib, row["document"], "info"), row["info"]
+    is_word_doc = row["page_count"] == 0
+    if is_word_doc and _word_history_enabled(con):
+        row.pop("info", None)
+        row.pop("source", None)
+        _resolve_word_revision_source(
+            con,
+            active,
+            row,
+            include_info=include_info,
+            include_source=include_source,
         )
-    if include_source:
-        row["source"] = active.decrypt_bytes(
-            storage.ctx_project(lib, row["document"], "source"), row["source"]
-        )
+    else:
+        row["source_version"] = None
+        row["source_status"] = "legacy" if is_word_doc else "pdf"
+        if include_info:
+            row["info"] = active.decrypt_json_str(
+                storage.ctx_project(lib, row["document"], "info"), row["info"]
+            )
+        if include_source:
+            row["source"] = active.decrypt_bytes(
+                storage.ctx_project(lib, row["document"], "source"), row["source"]
+            )
     if include_spec:
         row["spec"] = active.decrypt_json_str(
             storage.ctx_revision(lib, row["id"], row["rev"], "spec"), row["spec"]
@@ -317,10 +478,20 @@ def get(
 
 def custom_suite(con, row, crypto=None):
     active = crypto or crypto_for(con)
-    match = con.execute(
-        "SELECT rev, cases FROM suites WHERE project=? AND rev<=? ORDER BY rev DESC LIMIT 1",
-        (row["id"], row["rev"]),
-    ).fetchone()
+    source_version = row.get("source_version")
+    if source_version and _word_history_enabled(con):
+        match = con.execute(
+            """SELECT s.rev, s.cases FROM suites s
+               JOIN revision_sources rs ON rs.project=s.project AND rs.rev=s.rev
+               WHERE s.project=? AND s.rev<=? AND rs.source_version=? AND rs.status='available'
+               ORDER BY s.rev DESC LIMIT 1""",
+            (row["id"], row["rev"], source_version),
+        ).fetchone()
+    else:
+        match = con.execute(
+            "SELECT rev, cases FROM suites WHERE project=? AND rev<=? ORDER BY rev DESC LIMIT 1",
+            (row["id"], row["rev"]),
+        ).fetchone()
     if not match:
         return []
     return active.decrypt_json(
@@ -382,6 +553,128 @@ def placement_source(con, row, info, crypto=None):
     return next(iter(sources.values())) if len(sources) == 1 else None
 
 
+@lru_cache(maxsize=8)
+def _inspect_legacy_word_editable(source: bytes) -> tuple[bool, tuple[str, ...]]:
+    inspected = worker("inspect", source)
+    return (
+        bool(inspected.get("wordEditable")),
+        tuple(inspected.get("wordEditReasons") or ()),
+    )
+
+
+def _word_editable_status(
+    con, active, row: dict, info: dict
+) -> tuple[bool, list[str]]:
+    if (
+        info.get("wordEditCheckVersion") == WORD_EDIT_CHECK_VERSION
+        and isinstance(info.get("wordEditable"), bool)
+    ):
+        return bool(info["wordEditable"]), list(info.get("wordEditReasons") or [])
+    src = row.get("source")
+    if src is None:
+        lib = active.library_id
+        sv = row.get("source_version")
+        if sv and _word_history_enabled(con):
+            ws = con.execute(
+                "SELECT source FROM word_sources WHERE id=? AND document=?",
+                (sv, row["document"]),
+            ).fetchone()
+            if ws is None:
+                raise DataIntegrityError("Referenced Word source version is missing.")
+            src = active.decrypt_bytes(
+                storage.ctx_word_source(lib, row["document"], sv, "source"),
+                ws["source"],
+            )
+        else:
+            pr = con.execute(
+                "SELECT source FROM projects WHERE id=?", (row["document"],)
+            ).fetchone()
+            src = (
+                active.decrypt_bytes(
+                    storage.ctx_project(lib, row["document"], "source"), pr["source"]
+                )
+                if pr
+                else None
+            )
+    if not src:
+        return False, ["Original Word source could not be inspected"]
+    if hashlib.sha256(src).hexdigest() != info.get("hash"):
+        raise DataIntegrityError("Word source bytes failed integrity check.")
+    editable, reasons = _inspect_legacy_word_editable(src)
+    return editable, list(reasons)
+
+
+def word_history_mutation_blocker(con, pid: str, document: str) -> str:
+    if (
+        con.execute(
+            "SELECT COUNT(*) FROM interviews WHERE document=?", (document,)
+        ).fetchone()[0]
+        > 1
+    ):
+        return "Another interview shares this Word document."
+    if con.execute(
+        "SELECT 1 FROM invitations WHERE interview=? LIMIT 1", (pid,)
+    ).fetchone():
+        return "This interview already has magic links or submissions."
+    if con.execute(
+        "SELECT 1 FROM revisions WHERE project=? AND approved IS NOT NULL LIMIT 1",
+        (pid,),
+    ).fetchone():
+        return "This interview already has an approved revision."
+    return ""
+
+
+def word_in_place_blocker(
+    con,
+    pid: str,
+    document: str,
+    info: dict,
+    *,
+    active=None,
+    row: dict | None = None,
+    editable_override: tuple[bool, list[str]] | None = None,
+) -> str:
+    if not _word_history_enabled(con):
+        return (
+            "This library needs a one-time schema upgrade "
+            "(python -m studio.encrypt_cli upgrade-schema) before saving Word edits in place."
+        )
+    shared = word_history_mutation_blocker(con, pid, document)
+    if shared:
+        return shared
+    if editable_override is not None:
+        editable, reasons = editable_override
+    else:
+        editable, reasons = _word_editable_status(
+            con, active or crypto_for(con), row or {"document": document}, info
+        )
+    if not editable:
+        detail = f" ({'; '.join(reasons[:2])})" if reasons else ""
+        return f"This Word document uses layout features that cannot be edited in place{detail}."
+    return ""
+
+
+def _validate_copy_name(name: str | None, *, required: bool = False) -> str:
+    if name is None:
+        if required:
+            raise HTTPException(
+                422, "Enter a copy name of 1–94 plain characters without slashes."
+            )
+        return ""
+    raw_name = re.sub(r"\.docx$", "", name.strip(), flags=re.IGNORECASE).strip()
+    if (
+        not raw_name
+        or len(raw_name) > 94
+        or any(ord(c) < 32 for c in raw_name)
+        or "/" in raw_name
+        or "\\" in raw_name
+    ):
+        raise HTTPException(
+            422, "Enter a copy name of 1–94 plain characters without slashes."
+        )
+    return raw_name
+
+
 def describe(con, row, crypto=None):
     active = crypto or crypto_for(con)
     info, spec = json.loads(row["info"]), Spec.model_validate_json(row["spec"])
@@ -397,17 +690,99 @@ def describe(con, row, crypto=None):
         else []
     )
     info["flatSource"] = placement_source(con, row, info, active)
+    is_word = bool(info.get("word"))
+    history_enabled = _word_history_enabled(con)
+    history_blocker = (
+        word_history_mutation_blocker(con, row["id"], row["document"]) if is_word else ""
+    )
     history = []
-    for h in con.execute(
-        "SELECT rev, created, reviewer FROM revisions WHERE project=? ORDER BY rev DESC",
-        (row["id"],),
-    ).fetchall():
-        entry = dict(h)
-        entry["reviewer"] = active.decrypt_text(
-            storage.ctx_revision(active.library_id, row["id"], entry["rev"], "reviewer"),
-            entry["reviewer"],
+    if is_word and history_enabled:
+        hist_rows = con.execute(
+            """SELECT r.rev, r.created, r.reviewer, r.approved,
+                      rs.source_version, rs.status AS source_status
+               FROM revisions r
+               LEFT JOIN revision_sources rs ON rs.project=r.project AND rs.rev=r.rev
+               WHERE r.project=? ORDER BY r.rev DESC""",
+            (row["id"],),
+        ).fetchall()
+        head_rev = hist_rows[0]["rev"] if hist_rows else row["rev"]
+        head_sv = (
+            hist_rows[0]["source_version"]
+            if (hist_rows and hist_rows[0]["source_status"] == "available")
+            else None
         )
-        history.append(entry)
+        for h in hist_rows:
+            reviewer = active.decrypt_text(
+                storage.ctx_revision(active.library_id, row["id"], h["rev"], "reviewer"),
+                h["reviewer"],
+            )
+            is_current = h["rev"] == head_rev
+            rs_available = h["source_status"] == "available" and bool(
+                h["source_version"]
+            )
+            source_changed = bool(
+                rs_available and head_sv and h["source_version"] != head_sv
+            )
+            if is_current:
+                status, reason = "current", ""
+            elif not rs_available:
+                status = "unavailable"
+                reason = "Original Word file for this legacy revision is unavailable."
+            elif source_changed and history_blocker:
+                status, reason = "copy-only", history_blocker
+            else:
+                status, reason = "restorable", ""
+            history.append(
+                {
+                    "rev": h["rev"],
+                    "created": h["created"],
+                    "reviewer": reviewer,
+                    "approved": h["approved"],
+                    "current": is_current,
+                    "status": status,
+                    "reason": reason,
+                    "sourceChanged": source_changed,
+                    "downloadable": rs_available,
+                }
+            )
+    else:
+        hist_rows = con.execute(
+            "SELECT rev, created, reviewer, approved FROM revisions WHERE project=? ORDER BY rev DESC",
+            (row["id"],),
+        ).fetchall()
+        head_rev = hist_rows[0]["rev"] if hist_rows else row["rev"]
+        for h in hist_rows:
+            reviewer = active.decrypt_text(
+                storage.ctx_revision(active.library_id, row["id"], h["rev"], "reviewer"),
+                h["reviewer"],
+            )
+            is_current = h["rev"] == head_rev
+            if is_current:
+                status, reason, downloadable = "current", "", True
+            elif is_word:
+                status = "unavailable"
+                reason = "Upgrade this library schema (upgrade-schema) to restore Word revisions."
+                downloadable = False
+            else:
+                status, reason, downloadable = "restorable", "", True
+            history.append(
+                {
+                    "rev": h["rev"],
+                    "created": h["created"],
+                    "reviewer": reviewer,
+                    "approved": h["approved"],
+                    "current": is_current,
+                    "status": status,
+                    "reason": reason,
+                    "sourceChanged": False,
+                    "downloadable": downloadable,
+                }
+            )
+    blocker = (
+        word_in_place_blocker(con, row["id"], row["document"], info, active=active, row=row)
+        if is_word
+        else ""
+    )
     return dict(
         layout=layout_items,
         id=row["id"],
@@ -428,6 +803,14 @@ def describe(con, row, crypto=None):
         reviewer=row["reviewer"],
         approved=row["approved"],
         history=history,
+        **(
+            {
+                "canSaveInPlace": not blocker,
+                "saveInPlaceReason": blocker,
+            }
+            if is_word
+            else {}
+        ),
     )
 
 
@@ -443,9 +826,14 @@ def health():
     with db() as con:
         con.execute("SELECT 1")
         active = crypto_for(con)
+        word_history = 1 if _word_history_enabled(con) else 0
     return {
         "version": VERSION,
         "storage": True,
+        "wordInterviews": True,
+        "wordEditor": True,
+        "wordRevisionHistory": word_history,
+        "bootId": _SERVER_BOOT_ID,
         "encryption": {
             "enabled": True,
             "version": storage.ENCRYPTION_VERSION,
@@ -504,6 +892,7 @@ def projects():
         rows = con.execute(
             """
             SELECT w.id,w.name,COUNT(DISTINCT i.document) AS documents,
+            COUNT(DISTINCT CASE WHEN p.page_count = 0 THEN i.document END) AS words,
             COUNT(*) AS interviews,COUNT(r.approved) AS approved,MAX(r.created) AS created
             """
             + LATEST
@@ -512,6 +901,8 @@ def projects():
         result = []
         for r in rows:
             item = dict(r)
+            if not item["words"]:
+                item.pop("words")
             item["name"] = active.decrypt_text(
                 storage.ctx_workspace(active.library_id, item["id"]), item["name"]
             )
@@ -550,6 +941,7 @@ def overview(con, wid, crypto=None):
                     r["filename"],
                 ),
                 "pages": r["pages"],
+                **({"word": True} if r["pages"] == 0 else {}),
                 "fields": r["fields"],
                 "packet": bool(r["parts"]),
                 "interviews": [],
@@ -658,12 +1050,16 @@ def delete_project(wid: str, body: DeleteProject):
             raise HTTPException(
                 409, "Project changed. Refresh the library before deleting."
             )
-        for table, key in (
+        tables = storage.existing_tables(con, is_postgres=hosted.HOSTED)
+        delete_order = [
             ("invitations", "interview"),
             ("outputs", "project"),
             ("suites", "project"),
-            ("revisions", "project"),
-        ):
+        ]
+        if "revision_sources" in tables:
+            delete_order.append(("revision_sources", "project"))
+        delete_order.append(("revisions", "project"))
+        for table, key in delete_order:
             con.execute(
                 f"DELETE FROM {table} WHERE {key} IN (SELECT id FROM interviews WHERE workspace=?)",
                 (wid,),
@@ -676,6 +1072,8 @@ def delete_project(wid: str, body: DeleteProject):
             ).fetchone():
                 continue
             con.execute("DELETE FROM layouts WHERE document=?", params)
+            if "word_sources" in tables:
+                con.execute("DELETE FROM word_sources WHERE document=?", params)
             # Retain anonymous token totals for the account usage meter.
             con.execute(
                 "UPDATE jev_usage SET document=NULL,batch=NULL,suggestions=NULL WHERE document=?",
@@ -708,6 +1106,7 @@ def new_interview(wid: str, body: NewInterview):
         )
         if not info["fields"]:
             raise HTTPException(422, "This PDF has no native form fields.")
+        origin = None
         if body.copy_from:
             origin = get(
                 con,
@@ -741,13 +1140,25 @@ def new_interview(wid: str, body: NewInterview):
             raise HTTPException(
                 409, "That interview name is already in use for this PDF."
             )
-        enc_spec = active.encrypt_json_str(
-            storage.ctx_revision(active.library_id, iid, 1, "spec"),
+        is_word = bool(info.get("word"))
+        source_version = None
+        if is_word and _word_history_enabled(con):
+            source_version = (
+                origin.get("source_version")
+                if origin is not None and origin.get("source_version")
+                else _resolve_current_word_source_version(
+                    con, active, body.document, info["hash"]
+                )
+            )
+        _create_revision(
+            con,
+            active,
+            iid,
+            1,
             spec.model_dump_json(),
-        )
-        con.execute(
-            "INSERT INTO revisions(project,rev,spec) VALUES(?,1,?)",
-            (iid, enc_spec),
+            document_id=body.document,
+            is_word=is_word,
+            source_version=source_version,
         )
         return describe(
             con,
@@ -757,13 +1168,25 @@ def new_interview(wid: str, body: NewInterview):
 
 
 @app.post("/api/projects")
-def create(file: UploadFile, workspace: str | None = None):
+def create(
+    file: UploadFile,
+    workspace: str | None = None,
+    meta: str | None = Form(default=None),
+):
     data = file.file.read(LIMIT + 1)
     if len(data) > LIMIT:
         raise HTTPException(
             413,
             "Maximum upload is 4 MB." if hosted.HOSTED else "Maximum upload is 12 MB.",
         )
+    word_meta = None
+    if meta is not None:
+        if len(meta) > 512_000:
+            raise HTTPException(422, "Word specification metadata is too large.")
+        try:
+            word_meta = WordAuthorMeta.model_validate_json(meta)
+        except ValidationError:
+            raise HTTPException(422, "Invalid Word specification.") from None
     spec = None
     parts = None
     filename = (
@@ -771,23 +1194,37 @@ def create(file: UploadFile, workspace: str | None = None):
         or "Untitled.pdf"
     )
     name = Path(filename).stem.strip() or "Untitled"
+    info = None
     if data.startswith(b"PK"):
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if (
-                    len(z.infolist()) != 2
-                    or sum(i.file_size for i in z.infolist()) > LIMIT + 500000
-                ):
-                    raise ValueError
-                data = z.read("template.pdf")
-                package = json.loads(z.read("automation.json"))
-                if (
-                    package["version"] != VERSION
-                    or hashlib.sha256(data).hexdigest() != package["hash"]
-                ):
-                    raise ValueError
-                spec = Spec.model_validate(package["spec"])
-                parts = package.get("parts")
+                if "word/document.xml" in z.namelist():
+                    info = worker("inspect", data)
+                elif "automation.json" not in z.namelist():
+                    imported = worker("import-da", data, limit=LIMIT)
+                    data = base64.b64decode(imported["pdf"])
+                    filename, info = imported["filename"], imported["info"]
+                    spec = Spec.model_validate(imported["spec"])
+                else:
+                    if (
+                        len(z.infolist()) != 2
+                        or sum(i.file_size for i in z.infolist()) > LIMIT + 500000
+                    ):
+                        raise ValueError
+                    template = "template.docx" if "template.docx" in z.namelist() else "template.pdf"
+                    data = z.read(template)
+                    if template == "template.docx":
+                        if not data.startswith(b"PK"):
+                            raise ValueError
+                        info = worker("inspect", data)
+                    package = json.loads(z.read("automation.json"))
+                    if (
+                        package["version"] != VERSION
+                        or hashlib.sha256(data).hexdigest() != package["hash"]
+                    ):
+                        raise ValueError
+                    spec = Spec.model_validate(package["spec"])
+                    parts = package.get("parts")
         except (
             zipfile.BadZipFile,
             KeyError,
@@ -800,10 +1237,23 @@ def create(file: UploadFile, workspace: str | None = None):
     if spec is None and data.startswith((b"\xff\xd8", b"\x89PNG")):
         data = base64.b64decode(worker("normalize", data)["pdf"])
         filename = name + ".pdf"
-    if not data.startswith(b"%PDF-"):
-        raise HTTPException(422, "Choose a blank PDF, JPEG, PNG or Docky ZIP.")
+    if info and info.get("word"):
+        if parts is not None:
+            raise HTTPException(422, "Word templates cannot contain PDF packets.")
+        if len(data) > (4_000_000 if hosted.HOSTED else 8 * 1024 * 1024):
+            raise HTTPException(
+                413,
+                "Hosted templates must be under 4 MB."
+                if hosted.HOSTED
+                else "Use a Word template under 8 MB.",
+            )
+        filename = name[:94] + ".docx"
+    elif not data.startswith(b"%PDF-"):
+        raise HTTPException(
+            422, "Choose a blank PDF, DOCX, JPEG, PNG, Docky ZIP or docassemble ZIP."
+        )
     try:
-        info = worker("inspect", data)
+        info = info or worker("inspect", data)
     except HTTPException as exc:
         if spec is not None or "unrotated" not in exc.detail:
             raise
@@ -820,6 +1270,11 @@ def create(file: UploadFile, workspace: str | None = None):
             packets.restore_parts(info, parts)
         except ValueError:
             raise HTTPException(422, "Invalid packet page ranges.") from None
+    if spec is None and info.get("word") and word_meta is not None:
+        try:
+            spec = reconcile_word_spec(info, word_meta)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
     spec = spec or propose(info)
     validate(spec, info)
     with db() as con:
@@ -867,12 +1322,21 @@ def store_document(
         "INSERT INTO interviews(id,workspace,document,name,name_hmac) VALUES(?,?,?,?,?)",
         (pid, workspace, pid, enc_interview_name, name_hmac),
     )
-    enc_spec = active.encrypt_json_str(
-        storage.ctx_revision(lib, pid, 1, "spec"), spec.model_dump_json()
+    is_word = bool(info.get("word"))
+    source_version = (
+        _create_word_source(con, active, pid, info, data)
+        if is_word and _word_history_enabled(con)
+        else None
     )
-    con.execute(
-        "INSERT INTO revisions(project,rev,spec) VALUES(?,1,?)",
-        (pid, enc_spec),
+    _create_revision(
+        con,
+        active,
+        pid,
+        1,
+        spec.model_dump_json(),
+        document_id=pid,
+        is_word=is_word,
+        source_version=source_version,
     )
     return describe(
         con,
@@ -914,6 +1378,8 @@ class Change(Strict):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False)
     revision: int
     restore: int | None = None
+    mode: Literal["restore", "copy"] = "restore"
+    name: str | None = None
     examples: list[Example] = Field(default_factory=list, max_length=2)
     spec: Spec | None = None
     reviewer: str = Field(default="", max_length=100)
@@ -1404,6 +1870,420 @@ def prepare_copy(pid: str, body: Layout):
         )
 
 
+def _word_save_payload_digest(
+    pid: str,
+    document: str,
+    revision: int,
+    source_hash: str | None,
+    workspace: str,
+    mode: str,
+    intent: str,
+    clean_copy_name: str,
+    data: bytes,
+    word_meta: WordAuthorMeta | None,
+) -> str:
+    payload = {
+        "pid": pid,
+        "document": document,
+        "revision": revision,
+        "source_hash": source_hash or "",
+        "workspace": workspace,
+        "mode": mode,
+        "intent": intent,
+        "copy_name": clean_copy_name,
+        "file_hash": hashlib.sha256(data).hexdigest(),
+        "meta": (
+            json.dumps(
+                word_meta.model_dump(mode="json"),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            if word_meta is not None
+            else ""
+        ),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _lookup_word_save_op(library_id: str, pid: str, operation_id: str) -> dict | None:
+    with _WORD_SAVE_OPS_LOCK:
+        entry = _WORD_SAVE_OPS.get((library_id, pid, operation_id))
+        if entry is not None:
+            _WORD_SAVE_OPS.move_to_end((library_id, pid, operation_id))
+            return dict(entry)
+    return None
+
+
+def _record_word_save_op(library_id: str, pid: str, operation_id: str, entry: dict):
+    global _WORD_SAVE_OPS_EVICTED
+    key = (library_id, pid, operation_id)
+    with _WORD_SAVE_OPS_LOCK:
+        _WORD_SAVE_OPS[key] = dict(entry)
+        _WORD_SAVE_OPS.move_to_end(key)
+        while len(_WORD_SAVE_OPS) > _WORD_SAVE_OPS_MAX:
+            _WORD_SAVE_OPS.popitem(last=False)
+            _WORD_SAVE_OPS_EVICTED = True
+
+
+@app.get(base + "/revise-word/{operation_id}")
+def check_revise_word_op(pid: str, operation_id: str):
+    if not _OP_ID_RE.match(operation_id):
+        raise HTTPException(422, "Invalid operation ID.")
+    with db() as con:
+        active = crypto_for(con)
+        # Ensure owning interview exists.
+        get(
+            con,
+            pid,
+            crypto=active,
+            include_source=False,
+            include_info=False,
+            include_spec=False,
+            include_names=False,
+        )
+        entry = _lookup_word_save_op(active.library_id, pid, operation_id)
+        if entry is not None:
+            exists = con.execute(
+                "SELECT 1 FROM interviews WHERE id=?", (entry["result_id"],)
+            ).fetchone()
+            if exists:
+                return {
+                    "status": "committed",
+                    "certain": True,
+                    "bootId": _SERVER_BOOT_ID,
+                    "projectId": entry["result_id"],
+                    "revision": entry["result_revision"],
+                    "name": entry["result_name"],
+                    "mode": entry["mode"],
+                }
+            return {
+                "status": "unknown",
+                "certain": False,
+                "bootId": _SERVER_BOOT_ID,
+            }
+    certain = (not hosted.HOSTED) and (not _WORD_SAVE_OPS_EVICTED)
+    return {
+        "status": "not_found" if certain else "unknown",
+        "certain": certain,
+        "bootId": _SERVER_BOOT_ID,
+    }
+
+
+@app.post(base + "/revise-word")
+def revise_word(
+    pid: str,
+    file: UploadFile,
+    revision: int = Form(...),
+    workspace: str = Form(...),
+    meta: str | None = Form(default=None),
+    mode: str = Form(default="copy"),
+    name: str | None = Form(default=None),
+    intent: str = Form(default="original"),
+    source_hash: str | None = Form(default=None),
+    document: str | None = Form(default=None),
+    operation_id: str | None = Form(default=None),
+):
+    if mode not in ("copy", "replace"):
+        raise HTTPException(422, "Invalid save mode.")
+    if intent not in ("original", "simplified-copy"):
+        raise HTTPException(422, "Invalid edit intent.")
+    if operation_id is not None and not _OP_ID_RE.match(operation_id):
+        raise HTTPException(422, "Invalid operation ID.")
+    if mode == "replace" and intent != "original":
+        raise HTTPException(
+            409,
+            "A simplified editable copy cannot replace the original Word document. Use Save as copy instead.",
+        )
+    clean_copy_name = _validate_copy_name(name, required=False) if mode == "copy" else ""
+    word_limit = 4_000_000 if hosted.HOSTED else 8 * 1024 * 1024
+    data = file.file.read(word_limit + 1)
+    if len(data) > word_limit:
+        raise HTTPException(
+            413,
+            "Hosted templates must be under 4 MB."
+            if hosted.HOSTED
+            else "Use a Word template under 8 MB.",
+        )
+    if not data.startswith(b"PK"):
+        raise HTTPException(422, "Upload a valid .docx Word document.")
+    word_meta = None
+    if meta is not None:
+        if len(meta) > 512_000:
+            raise HTTPException(422, "Word specification metadata is too large.")
+        try:
+            word_meta = WordAuthorMeta.model_validate_json(meta)
+        except ValidationError:
+            raise HTTPException(422, "Invalid Word specification.") from None
+    orig_editable: tuple[bool, list[str]] | None = None
+    orig_checked_hash: str | None = None
+    op_digest: str | None = None
+    op_lib: str | None = None
+    with db() as con:
+        active = crypto_for(con)
+        op_lib = active.library_id
+        if operation_id is not None:
+            iv_row = con.execute(
+                "SELECT document FROM interviews WHERE id=?", (pid,)
+            ).fetchone()
+            resolved_doc = document if document is not None else (
+                iv_row["document"] if iv_row else ""
+            )
+            op_digest = _word_save_payload_digest(
+                pid,
+                resolved_doc,
+                revision,
+                source_hash,
+                workspace,
+                mode,
+                intent,
+                clean_copy_name,
+                data,
+                word_meta,
+            )
+            prior_op = _lookup_word_save_op(active.library_id, pid, operation_id)
+            if prior_op is not None:
+                if prior_op["payload_digest"] != op_digest:
+                    raise HTTPException(
+                        409,
+                        "This save attempt does not match the earlier completed save. Check the saved result or save your updated draft explicitly.",
+                    )
+                return describe(
+                    con,
+                    get(
+                        con,
+                        prior_op["result_id"],
+                        crypto=active,
+                        include_report=True,
+                        include_reviewer=True,
+                    ),
+                    active,
+                )
+        old = current(
+            con,
+            pid,
+            revision,
+            crypto=active,
+            include_source=(mode == "replace"),
+            include_info=True,
+            include_spec=False,
+            include_names=False,
+        )
+        if old["workspace"] != workspace or (
+            document is not None and old["document"] != document
+        ):
+            raise HTTPException(
+                409, "This document belongs to another project. Reload before saving."
+            )
+        pre_info = json.loads(old["info"])
+        if not pre_info.get("word"):
+            raise HTTPException(
+                422, "Document editing is only available for Word templates."
+            )
+        if source_hash is not None and pre_info.get("hash") != source_hash:
+            raise HTTPException(
+                409, "The Word document changed. Reload before saving."
+            )
+        if mode == "replace":
+            if not _word_history_enabled(con):
+                raise HTTPException(
+                    409,
+                    "This library needs a one-time schema upgrade (python -m studio.encrypt_cli upgrade-schema) before saving Word edits in place. Use Save as copy instead.",
+                )
+            orig_editable = _word_editable_status(con, active, old, pre_info)
+            orig_checked_hash = pre_info.get("hash")
+            pre_blocker = word_in_place_blocker(
+                con,
+                pid,
+                old["document"],
+                pre_info,
+                active=active,
+                row=old,
+                editable_override=orig_editable,
+            )
+            if pre_blocker:
+                raise HTTPException(
+                    409,
+                    f"{pre_blocker} Use Save as copy instead.",
+                )
+    info = worker("inspect", data)
+    if not info.get("word"):
+        raise HTTPException(422, "Upload a valid .docx Word document.")
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        active = crypto_for(con)
+        op_lib = active.library_id
+        if operation_id is not None and op_digest is not None:
+            prior_op = _lookup_word_save_op(active.library_id, pid, operation_id)
+            if prior_op is not None:
+                if prior_op["payload_digest"] != op_digest:
+                    raise HTTPException(
+                        409,
+                        "This save attempt does not match the earlier completed save. Check the saved result or save your updated draft explicitly.",
+                    )
+                return describe(
+                    con,
+                    get(
+                        con,
+                        prior_op["result_id"],
+                        crypto=active,
+                        include_report=True,
+                        include_reviewer=True,
+                    ),
+                    active,
+                )
+        old = current(
+            con,
+            pid,
+            revision,
+            crypto=active,
+            include_source=False,
+            include_info=True,
+            include_spec=True,
+            include_names=True,
+        )
+        if old["workspace"] != workspace or (
+            document is not None and old["document"] != document
+        ):
+            raise HTTPException(
+                409, "This document belongs to another project. Reload before saving."
+            )
+        old_info = json.loads(old["info"])
+        if not old_info.get("word"):
+            raise HTTPException(
+                422, "Document editing is only available for Word templates."
+            )
+        if source_hash is not None and old_info.get("hash") != source_hash:
+            raise HTTPException(
+                409, "The Word document changed. Reload before saving."
+            )
+        old_spec = Spec.model_validate_json(old["spec"])
+        try:
+            spec = reconcile_word_spec(info, word_meta, old_info, old_spec)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        validate(spec, info)
+        if mode == "replace":
+            if not _word_history_enabled(con):
+                raise HTTPException(
+                    409,
+                    "This library needs a one-time schema upgrade (python -m studio.encrypt_cli upgrade-schema) before saving Word edits in place. Use Save as copy instead.",
+                )
+            if old_info.get("hash") != orig_checked_hash:
+                raise HTTPException(
+                    409, "The Word document changed while saving. Reload before saving."
+                )
+            blocker = word_in_place_blocker(
+                con,
+                pid,
+                old["document"],
+                old_info,
+                active=active,
+                row=old,
+                editable_override=orig_editable,
+            )
+            if blocker:
+                raise HTTPException(
+                    409,
+                    f"{blocker} Use Save as copy instead.",
+                )
+            lib = active.library_id
+            old_sv = old.get("source_version")
+            if not old_sv:
+                raise DataIntegrityError("Current Word revision is missing its source version.")
+            same_source = info["hash"] == old_info.get("hash")
+            new_sv = (
+                old_sv
+                if same_source
+                else _create_word_source(con, active, old["document"], info, data)
+            )
+            new_rev = old["rev"] + 1
+            _create_revision(
+                con,
+                active,
+                pid,
+                new_rev,
+                spec.model_dump_json(),
+                document_id=old["document"],
+                is_word=True,
+                source_version=new_sv,
+            )
+            if not same_source:
+                enc_empty_suite = active.encrypt_json(
+                    storage.ctx_suite(lib, pid, new_rev), []
+                )
+                con.execute(
+                    "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
+                    (pid, new_rev, enc_empty_suite),
+                )
+                page_count, field_count, part_count = storage.derived_project_counts(
+                    info
+                )
+                enc_info = active.encrypt_json(
+                    storage.ctx_project(lib, old["document"], "info"), info
+                )
+                enc_source = active.encrypt_bytes(
+                    storage.ctx_project(lib, old["document"], "source"), data
+                )
+                con.execute(
+                    "UPDATE projects SET info=?, source=?, page_count=?, field_count=?, part_count=? WHERE id=?",
+                    (
+                        enc_info,
+                        enc_source,
+                        page_count,
+                        field_count,
+                        part_count,
+                        old["document"],
+                    ),
+                )
+                con.execute(
+                    "UPDATE jev_usage SET document=NULL,batch=NULL,suggestions=NULL WHERE document=?",
+                    (old["document"],),
+                )
+            result = describe(
+                con,
+                get(con, pid, crypto=active, include_report=True, include_reviewer=True),
+                active,
+            )
+        else:
+            if clean_copy_name:
+                filename = f"{clean_copy_name}.docx"
+            else:
+                stem = re.sub(
+                    r"\s*·\s*Revised\s+\d+$", "", Path(old["document_name"]).stem
+                )[:70]
+                count = con.execute(
+                    "SELECT COUNT(DISTINCT document) FROM interviews WHERE workspace=?",
+                    (old["workspace"],),
+                ).fetchone()[0]
+                filename = f"{stem} · Revised {count}.docx"
+            result = store_document(
+                con,
+                old["workspace"],
+                old["name"],
+                filename,
+                info,
+                data,
+                spec,
+                crypto=active,
+            )
+    if operation_id is not None and op_digest is not None and op_lib is not None:
+        _record_word_save_op(
+            op_lib,
+            pid,
+            operation_id,
+            {
+                "payload_digest": op_digest,
+                "result_id": result["id"],
+                "result_revision": result["revision"],
+                "result_name": result["documentName"],
+                "mode": mode,
+            },
+        )
+    return result
+
+
 packets.install(app, db, current, worker, store_document, LIMIT)
 sharing.install(app, db, get, current, worker, crypto_for)
 
@@ -1475,37 +2355,135 @@ def change(pid: str, action: str, body: Change):
             include_spec=True,
             include_report=(action == "approve"),
             include_reviewer=False,
-            include_names=False,
+            include_names=(action == "restore" and body.mode == "copy"),
         )
         info, spec = json.loads(row["info"]), Spec.model_validate_json(row["spec"])
-        if action == "restore" and body.restore:
+        is_word = bool(info.get("word"))
+        if action == "restore":
+            if not body.restore or body.restore < 1:
+                raise HTTPException(422, "Choose a valid revision to restore.")
+            if is_word and not _word_history_enabled(con):
+                raise HTTPException(
+                    409,
+                    "This library needs a one-time schema upgrade (python -m studio.encrypt_cli upgrade-schema) before restoring Word revisions.",
+                )
             previous = get(
                 con,
                 pid,
                 body.restore,
                 crypto=active,
-                include_source=False,
-                include_info=False,
+                include_source=is_word,
+                include_info=True,
                 include_spec=True,
                 include_names=False,
             )
-            new_rev = row["rev"] + 1
-            enc_spec = active.encrypt_json_str(
-                storage.ctx_revision(lib, pid, new_rev, "spec"), previous["spec"]
+            prev_info = json.loads(previous["info"])
+            prev_spec = Spec.model_validate_json(previous["spec"])
+            prev_suite = custom_suite(con, previous, active)
+            validate(
+                prev_spec,
+                prev_info,
+                any(b.question == "prior" for b in prev_spec.bindings.values()),
             )
+            prev_field_ids = {f["id"] for f in prev_info.get("fields") or ()}
+            for case in prev_suite:
+                expected = case.get("expected") if isinstance(case, dict) else None
+                if not isinstance(expected, dict) or not set(expected) <= prev_field_ids:
+                    raise DataIntegrityError(
+                        "Saved scenario expectations do not match the selected revision."
+                    )
+            if body.mode == "copy":
+                if not is_word:
+                    raise HTTPException(
+                        422, "Restore as copy is only available for Word templates."
+                    )
+                clean_name = _validate_copy_name(body.name, required=True)
+                copied = store_document(
+                    con,
+                    row["workspace"],
+                    row["name"],
+                    f"{clean_name}.docx",
+                    prev_info,
+                    previous["source"],
+                    prev_spec,
+                    crypto=active,
+                )
+                if prev_suite:
+                    enc_suite = active.encrypt_json(
+                        storage.ctx_suite(lib, copied["id"], 1), prev_suite
+                    )
+                    con.execute(
+                        "INSERT INTO suites(project,rev,cases) VALUES(?,1,?)",
+                        (copied["id"], enc_suite),
+                    )
+                    copied = describe(
+                        con,
+                        get(
+                            con,
+                            copied["id"],
+                            crypto=active,
+                            include_report=True,
+                            include_reviewer=True,
+                        ),
+                        active,
+                    )
+                return copied
+            changes_source = is_word and (
+                previous.get("source_version") != row.get("source_version")
+            )
+            if changes_source:
+                blocker = word_history_mutation_blocker(con, pid, row["document"])
+                if blocker:
+                    raise HTTPException(
+                        409,
+                        f"{blocker} Use Restore as copy instead.",
+                    )
+            new_rev = row["rev"] + 1
             enc_suite = active.encrypt_json(
                 storage.ctx_suite(lib, pid, new_rev),
-                custom_suite(con, previous, active),
+                prev_suite,
             )
             try:
-                con.execute(
-                    "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, new_rev, enc_spec),
+                _create_revision(
+                    con,
+                    active,
+                    pid,
+                    new_rev,
+                    previous["spec"],
+                    document_id=row["document"],
+                    is_word=is_word,
+                    source_version=previous.get("source_version"),
                 )
                 con.execute(
                     "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
                     (pid, new_rev, enc_suite),
                 )
+                if changes_source:
+                    page_count, field_count, part_count = storage.derived_project_counts(
+                        prev_info
+                    )
+                    enc_info = active.encrypt_json(
+                        storage.ctx_project(lib, row["document"], "info"), prev_info
+                    )
+                    enc_source = active.encrypt_bytes(
+                        storage.ctx_project(lib, row["document"], "source"),
+                        previous["source"],
+                    )
+                    con.execute(
+                        "UPDATE projects SET info=?, source=?, page_count=?, field_count=?, part_count=? WHERE id=?",
+                        (
+                            enc_info,
+                            enc_source,
+                            page_count,
+                            field_count,
+                            part_count,
+                            row["document"],
+                        ),
+                    )
+                    con.execute(
+                        "UPDATE jev_usage SET document=NULL,batch=NULL,suggestions=NULL WHERE document=?",
+                        (row["document"],),
+                    )
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Revision changed. Reload.")
             return describe(
@@ -1541,17 +2519,20 @@ def change(pid: str, action: str, body: Change):
                     ):
                         raise HTTPException(422, "Choose an available expected option.")
             new_rev = row["rev"] + 1
-            enc_spec = active.encrypt_json_str(
-                storage.ctx_revision(lib, pid, new_rev, "spec"), row["spec"]
-            )
             enc_suite = active.encrypt_json(
                 storage.ctx_suite(lib, pid, new_rev),
                 [i.model_dump() for i in body.examples],
             )
             try:
-                con.execute(
-                    "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, new_rev, enc_spec),
+                _create_revision(
+                    con,
+                    active,
+                    pid,
+                    new_rev,
+                    row["spec"],
+                    document_id=row["document"],
+                    is_word=is_word,
+                    source_version=row.get("source_version"),
                 )
                 con.execute(
                     "INSERT INTO suites(project,rev,cases) VALUES(?,?,?)",
@@ -1583,14 +2564,16 @@ def change(pid: str, action: str, body: Change):
                 ),
             )
             new_rev = row["rev"] + 1
-            enc_spec = active.encrypt_json_str(
-                storage.ctx_revision(lib, pid, new_rev, "spec"),
-                spec.model_dump_json(),
-            )
             try:
-                con.execute(
-                    "INSERT INTO revisions(project,rev,spec) VALUES(?,?,?)",
-                    (pid, new_rev, enc_spec),
+                _create_revision(
+                    con,
+                    active,
+                    pid,
+                    new_rev,
+                    spec.model_dump_json(),
+                    document_id=row["document"],
+                    is_word=is_word,
+                    source_version=row.get("source_version"),
                 )
             except sqlite3.IntegrityError:
                 raise HTTPException(409, "Revision changed. Reload.")
@@ -1689,21 +2672,43 @@ def change(pid: str, action: str, body: Change):
 
 
 @app.get(base + "/pdf/{key}")
-def document(pid: str, key: str, page: int | None = None, part: int | None = None):
+def document(
+    pid: str,
+    key: str,
+    page: int | None = None,
+    part: int | None = None,
+    revision: int | None = None,
+):
     with db() as con:
         active = crypto_for(con)
         if key == "source":
             row = get(
                 con,
                 pid,
+                revision,
                 crypto=active,
                 include_source=True,
-                include_info=(part is not None),
+                include_info=True,
                 include_spec=False,
                 include_names=False,
             )
+            if (
+                revision is not None
+                and json.loads(row["info"]).get("word")
+                and not _word_history_enabled(con)
+                and revision
+                != con.execute(
+                    "SELECT MAX(rev) FROM revisions WHERE project=?", (pid,)
+                ).fetchone()[0]
+            ):
+                raise HTTPException(
+                    409,
+                    "Upgrade this library schema (upgrade-schema) to download historical Word revisions.",
+                )
             data = row["source"]
             parts = json.loads(row["info"]).get("parts", []) if part is not None else None
+            if revision is not None:
+                key = f"source-r{revision}"
         else:
             found = con.execute(
                 "SELECT id,project,rev,kind,pdf FROM outputs WHERE project=? AND id=?",
@@ -1741,6 +2746,12 @@ def document(pid: str, key: str, page: int | None = None, part: int | None = Non
                 raise HTTPException(404)
             data = base64.b64decode(worker("part", data, **parts[part - 1])["pdf"])
             key = f"part-{part}"
+    if data.startswith(b"PK"):
+        if page is not None:
+            return worker("page", data, page=page)
+        return Response(data, media_type=WORD_MIME, headers={
+            "Content-Disposition": f'attachment; filename="docky-{key}.docx"'
+        })
     if page is not None:
         return Response(
             base64.b64decode(worker("page", data, page=page)["png"]),
@@ -1776,6 +2787,8 @@ def export(pid: str, revision: int, docassemble: bool = False):
         )
     license_text = (ROOT / "fixtures/fruits-LICENSE.txt").read_text()
     if docassemble:
+        if state.get("word"):
+            raise HTTPException(422, "For Word templates, use Export Docky ZIP.")
         try:
             content = package(state, row["source"], license_text)
         except ValueError as exc:
@@ -1800,7 +2813,7 @@ def export(pid: str, revision: int, docassemble: bool = False):
         meta["template_license"] = license_text
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("template.pdf", row["source"])
+        z.writestr("template.docx" if state.get("word") else "template.pdf", row["source"])
         z.writestr("automation.json", json.dumps(meta, indent=2))
     return Response(
         out.getvalue(),

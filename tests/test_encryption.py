@@ -196,6 +196,28 @@ def test_raw_storage_canary_coverage_and_backup_inspection(client, tmp_path, mon
     plan = c.get(base + "/mapping?revision=3").json()
     _send(c, base + "/mapping", revision=3, batch=plan["pending"][0]["batch"])
 
+    # Word template canary so word_sources.info and word_sources.source are covered too
+    word_canary = "CANARY-WORD-SOURCE-7741"
+    canaries["word_src"] = word_canary
+    wbuf = io.BytesIO()
+    from zipfile import ZipFile
+
+    from studio import word as _word
+
+    with ZipFile(wbuf, "w") as wz:
+        wz.writestr(
+            "[Content_Types].xml",
+            '<Types><Override ContentType="' + _word.MIME + '.main+xml"/></Types>',
+        )
+        wz.writestr("_rels/.rels", "<Relationships/>")
+        wz.writestr(
+            "word/document.xml",
+            f'<w:document xmlns:w="{_word.W}"><w:body>'
+            f"<w:p><w:r><w:t>{word_canary} {{{{ full_name }}}}</w:t></w:r></w:p>"
+            "<w:sectPr/></w:body></w:document>",
+        )
+    _upload(c, "CANARY-WORD-DOC-7742.docx", wbuf.getvalue(), workspace=wid)
+
     # Inspect raw rows outside the application codec across ALL protected tables!
     with api.db() as con:
         for table, cols in encrypt_cli.PROTECTED_TEXT_COLUMNS.items():

@@ -209,3 +209,96 @@ def test_choice_validation_rules():
         )
         with pytest.raises(ValueError):
             spec.check(info)
+
+
+def test_placement_retains_independent_and_conditional_choices():
+    from studio.model import placed_spec, resolve
+
+    info = {
+        "hash": "synthetic",
+        "fields": [{"id": "f0", "type": "text", "page": 1, "label": "Employer"}],
+    }
+    spec = Spec.model_validate(
+        {
+            "questions": [
+                {"id": "q0", "prompt": "Employer", "group": "Work", "type": "text"},
+                {
+                    "id": "q1",
+                    "prompt": "Other delivery?",
+                    "group": "Info",
+                    "type": "check",
+                },
+                {
+                    "id": "q2",
+                    "prompt": "Delivery",
+                    "group": "Info",
+                    "type": "choice",
+                    "when": "q1",
+                    "options": ["Mail", "Email"],
+                },
+                {
+                    "id": "q3",
+                    "prompt": "State",
+                    "group": "Info",
+                    "type": "choice",
+                    "preset": "us_states",
+                    "required": True,
+                },
+            ],
+            "bindings": {"f0": {"question": "q0"}},
+        }
+    )
+    spec.check(info)
+    moved = placed_spec(
+        info,
+        [
+            {
+                "origin": "f0",
+                "page": 1,
+                "type": "text",
+                "label": "Employer",
+                "box": [0.1, 0.4, 0.5, 0.1],
+            }
+        ],
+        spec,
+    )
+    moved.check(info)
+    assert moved == spec
+    with pytest.raises(ValueError, match="Required"):
+        resolve(moved, {})
+
+
+@pytest.mark.parametrize(
+    "operator,match", [("equals", "Mail"), ("not_equals", "Mail"), ("contains", "mai")]
+)
+def test_editing_options_cannot_break_followups(client, operator, match):
+    p = client.post(
+        "/api/projects",
+        files={"file": ("fruits.pdf", Path("fixtures/fruits.pdf").read_bytes())},
+    ).json()
+    url = "/api/projects/" + p["id"] + "/save"
+    spec = p["spec"]
+    parent, child = spec["questions"][:2]
+    parent["options"] = ["Mail", "Pickup"]
+    child.update(when=parent["id"], operator=operator, match=match, required=True)
+    assert client.post(url, json={"revision": 1, "spec": spec}).status_code == 200
+    parent["options"] = ["Post", "Pickup"]
+    old = Spec.model_validate(spec)
+    assert any("Update that condition" in issue for issue in old.blockers(p))
+    bad = client.post(url, json={"revision": 2, "spec": spec})
+    assert bad.status_code == 422 and "Update that condition" in bad.text
+    child["match"] = "post"
+    assert client.post(url, json={"revision": 2, "spec": spec}).status_code == 200
+
+
+def test_free_text_captions_do_not_become_geographic_dropdowns():
+    for label in (
+        "State the reasons for your request",
+        "State your full legal name",
+        "County of birth",
+        "County of residence",
+        "State why",
+        "State of birth",
+    ):
+        assert presets.default_preset(label, "FL") == ""
+    assert presets.default_preset("State: ___", "TX") == "us_states"

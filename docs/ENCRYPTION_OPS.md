@@ -36,6 +36,7 @@ Associated data (AAD) is deterministically length-prefixed (`>I` big-endian byte
 | `workspaces` | `name` | `text` | `workspaces.id` / `""` |
 | `interviews` | `name` | `text` | `interviews.id` / `workspace=<wid>;document=<doc>` |
 | `projects` | `name`, `info`, `source` | `text`, `json`, `bytes` | `projects.id` / `""` |
+| `word_sources` | `info`, `source` | `json`, `bytes` | `word_sources.id` / `document=<doc>` |
 | `revisions` | `spec`, `report`, `reviewer` | `json`, `json`, `text` | `revisions.project` / `rev=<rev>` |
 | `suites` | `cases` | `json` | `suites.project` / `rev=<rev>` |
 | `layouts` | `items` | `json` | `layouts.document` / `""` |
@@ -50,7 +51,7 @@ SQL `NULL`, empty text `""`, JSON `"null"`, and empty bytes `b""` are distinguis
 
 | Metadata | Where stored | Purpose & exposure disclosure |
 | --- | --- | --- |
-| Opaque IDs & foreign keys | All tables (`id`, `workspace`, `document`, `project`, `interview`, `parent`) | Random UUID4 hex identifiers linking records. Reveals graph structure and record counts. |
+| Opaque IDs & foreign keys | All tables (`id`, `workspace`, `document`, `project`, `interview`, `parent`, `revision_sources.source_version`, `revision_sources.status`) | Random UUID4 hex identifiers and availability status linking records and immutable Word source versions. Reveals graph structure and record counts. |
 | Derived structural counts | `projects.page_count`, `field_count`, `part_count`; `layouts.item_count`; `invitations.issues`, `draft_rev`, `version`; `jev_usage.tokens` | Allows bounded workspace overviews and legacy flat-form lookup without SQL JSON extraction or decrypting every row. |
 | Timestamps & workflow state | `revisions.created`, `approved`; `invitations.created`, `expires`, `submitted`, `revoked`, `review`, `session`; `revisions.rev` | Lifecycle state, expiry, optimistic concurrency, and sorting. Reveals activity timing and access patterns. |
 | Ciphertext sizes | All encrypted columns | AES-GCM does not pad plaintext lengths; approximate PDF and JSON sizes remain observable. |
@@ -212,6 +213,36 @@ If interrupted, resume safely with `--resume`. Before skipping any completed tab
 ```
 
 Decrypts every protected value in every table in-process and checks exact byte-for-byte PDF equality, parsed JSON equality, text equality, row counts, foreign keys, derived counts, and `name_hmac` tags. Prints only counts and status (`"status": "verified"`).
+
+### Upgrade an existing encrypted library from schema v4 to v5 (`upgrade-schema`)
+
+Fresh libraries are created at schema version 5 (which adds immutable encrypted `word_sources` and `revision_sources` tables for Word revision history). Existing encrypted v4 libraries are **never** silently rewritten at startup; they continue to open for reading, mapping, filling, downloads, and named copies, while in-place Word saves and Word history restores return `409` until upgraded.
+
+1. **Quiesce all writers and create a verified backup first:**
+   - SQLite: `.venv/bin/python -m studio.encrypt_cli backup --home /path/to/docky-home --dest /path/to/backups/studio-pre-v5.sqlite`
+   - Postgres: take a provider snapshot or `pg_dump`.
+2. **Run a strictly read-only preflight check (`--dry-run`):**
+   ```sh
+   # Local SQLite
+   .venv/bin/python -m studio.encrypt_cli upgrade-schema --home /path/to/docky-home --dry-run
+
+   # Hosted Postgres
+   .venv/bin/python -m studio.encrypt_cli upgrade-schema --postgres-env DATABASE_URL --dry-run
+   ```
+   Preflight checks every surviving Word document's source hash and validates each surviving revision's `Spec` (and exact scenario suite) against it without modifying the database.
+3. **Apply the transactional, repeatable upgrade:**
+   ```sh
+   # Local SQLite
+   .venv/bin/python -m studio.encrypt_cli upgrade-schema --home /path/to/docky-home
+
+   # Hosted Postgres
+   .venv/bin/python -m studio.encrypt_cli upgrade-schema --postgres-env DATABASE_URL
+   ```
+   - Runs in a single transaction (including DDL and `PRAGMA user_version=5` on SQLite); any failure rolls back completely without modifying schema or rows.
+   - Re-encrypts each Word document's current source and metadata under fresh `word_sources` contexts (`document=<doc>`), links verified surviving revisions (`status='available'`), and marks unverifiable legacy revisions `status='unavailable'` (never inventing missing revisions or falling back to newer bytes).
+   - **Important:** Revisions already deleted by an earlier pre-v5 save cannot be recovered by `upgrade-schema`; recovering deleted historical originals requires an external backup taken before they were overwritten.
+   - Re-running `upgrade-schema` on an already-upgraded library is a safe no-op (`"status": "already_upgraded"`).
+4. **Rollback:** If you have not reopened writes after upgrading, simply restore your pre-v5 backup copy (SQLite file or Postgres snapshot). If new writes have occurred after cutover, export any newly created templates/downloads first before rolling back.
 
 ---
 

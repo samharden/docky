@@ -141,8 +141,9 @@ export function SmartMapping({ p, close, save, fields }: Props) {
                 </button>
               </div>
               <p>
-                Review labels and answer types for {total} supported PDF fields.
-                Only accepted changes will be saved to this interview.
+                Review labels and answer types for {total} supported{" "}
+                {p.word ? "Word" : "PDF"} fields. Only accepted changes will be
+                saved to this interview.
               </p>
               <div className="ai-meter">
                 <div className="row">
@@ -179,9 +180,9 @@ export function SmartMapping({ p, close, save, fields }: Props) {
                 <>
                   <p>
                     Analyze sends field names, labels, choices, page numbers,
-                    field types and nearby printed text to TypeSafe. The PDF and
-                    interview answers stay here. Labels placed on a fillable
-                    copy are included. Use public blank forms only.
+                    field types and nearby printed text to TypeSafe. The
+                    document and interview answers stay here. Labels placed on a
+                    fillable copy are included. Use public blank forms only.
                   </p>
                   <details>
                     <summary>Preview field data to be sent</summary>

@@ -1,12 +1,14 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Modal } from "./AISettings";
 import {
   api,
-  visibleIds,
-  activeAnswers,
+  compile,
+  edit as applyEdit,
+  initialize,
   type Answers,
   type Question,
   type Part,
+  type Result,
 } from "./types";
 import type { Submission } from "./Submissions";
 type Details = {
@@ -33,9 +35,30 @@ export function Review({
     links = "projects/" + row.interview + "/links",
     pdf = "/api/" + links + "/" + row.id + "/pdf";
   const [data, set] = useState<Details>();
-  const [values, change] = useState<Answers>({});
+  const [editState, setEditState] = useState<Result | null>(null);
   const [mode, show] = useState<"view" | "edit" | "request">("view");
   const [page, turn] = useState(1);
+  const [wordText, setWordText] = useState<string>();
+  useEffect(() => {
+    if (!row.word || !data) return;
+    const controller = new AbortController();
+    setWordText(undefined);
+    api<{ text: string }>(
+      links + "/" + row.id + "/pdf?page=1&v=" + data.version,
+      undefined,
+      controller.signal,
+    )
+      .then((result) => {
+        if (!controller.signal.aborted) setWordText(result.text);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted)
+          setWordText(
+            "Preview unavailable. Download the Word document to review it.",
+          );
+      });
+    return () => controller.abort();
+  }, [row.word, row.id, links, data?.version]);
   const [note, write] = useState("");
   const [remote, setRemote] = useState(false);
   const [host, setHost] = useState<{ hosted: boolean; available: boolean }>();
@@ -53,7 +76,15 @@ export function Review({
       })
       .catch((e) => fail(e.message));
   }, [url, links]);
-  const active = visibleIds(data?.questions || [], values);
+  const plan = useMemo(
+    () => (data ? compile(data.questions) : null),
+    [data],
+  );
+  const active = useMemo(
+    () => new Set(editState?.visible ?? []),
+    [editState],
+  );
+  const values = editState?.answers ?? {};
   const locked = data && ["Approved", "Revised"].includes(data.review);
   async function act(decision: string) {
     if (!data || busy) return;
@@ -76,9 +107,7 @@ export function Review({
           await api<Details>(url + "/" + decision, {
             version,
             answers:
-              decision === "correct"
-                ? activeAnswers(data.questions, values)
-                : {},
+              decision === "correct" && editState ? editState.answers : {},
           }),
         );
       }
@@ -130,27 +159,31 @@ export function Review({
             {mode === "view" ? (
               <>
                 <div className="row wrap">
-                  <a href={pdf}>Download PDF</a>
+                  <a href={pdf}>Download {row.word ? "DOCX" : "PDF"}</a>
                   {data.corrected && (
-                    <a href={pdf + "?original=true"}>Original PDF</a>
+                    <a href={pdf + "?original=true"}>
+                      Original {row.word ? "DOCX" : "PDF"}
+                    </a>
                   )}
                   {data.parts.map((part, i) => (
                     <a key={i} href={pdf + "?part=" + (i + 1)}>
                       {part.name}
                     </a>
                   ))}
-                  <select
-                    style={{ width: "auto" }}
-                    aria-label="Preview page"
-                    value={page}
-                    onChange={(e) => turn(+e.target.value)}
-                  >
-                    {Array.from({ length: data.pages }, (_, i) => (
-                      <option value={i + 1} key={i}>
-                        Page {i + 1} of {data.pages}
-                      </option>
-                    ))}
-                  </select>
+                  {!row.word && (
+                    <select
+                      style={{ width: "auto" }}
+                      aria-label="Preview page"
+                      value={page}
+                      onChange={(e) => turn(+e.target.value)}
+                    >
+                      {Array.from({ length: data.pages }, (_, i) => (
+                        <option value={i + 1} key={i}>
+                          Page {i + 1} of {data.pages}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                 </div>
                 {!data.answers && (
                   <p>
@@ -158,14 +191,22 @@ export function Review({
                     start blank.
                   </p>
                 )}
-                <img
-                  className="review-page"
-                  alt={"Submitted PDF page " + page}
-                  src={pdf + "?page=" + page + "&v=" + data.version}
-                  onError={() =>
-                    fail("Preview unavailable. Download the PDF to review it.")
-                  }
-                />
+                {row.word ? (
+                  <div className="word-paper">
+                    {wordText ?? "Loading Word preview…"}
+                  </div>
+                ) : (
+                  <img
+                    className="review-page"
+                    alt={"Submitted PDF page " + page}
+                    src={pdf + "?page=" + page + "&v=" + data.version}
+                    onError={() =>
+                      fail(
+                        "Preview unavailable. Download the PDF to review it.",
+                      )
+                    }
+                  />
+                )}
               </>
             ) : mode === "request" ? (
               <>
@@ -200,17 +241,21 @@ export function Review({
             ) : (
               <>
                 <p>
-                  Corrections create a new copy. The original PDF stays
+                  Corrections create a new copy. The original document stays
                   available.
                 </p>
                 {data.questions
                   .filter((q) => active.has(q.id))
                   .map((q) => {
                     const value = String(values[q.id] ?? "");
-                    const update = (v: string | boolean) =>
-                      change(
-                        activeAnswers(data.questions, { ...values, [q.id]: v }),
+                    const update = (v: string | boolean) => {
+                      if (!plan || !editState) return;
+                      setEditState(
+                        applyEdit(plan, editState, q.id, v, {
+                          applyDefaults: false,
+                        }),
                       );
+                    };
                     return (
                       <label key={q.id}>
                         <small>{q.group}</small>
@@ -272,7 +317,14 @@ export function Review({
               {data.answers && (
                 <button
                   onClick={() => {
-                    change(data.answers!);
+                    if (plan) {
+                      setEditState(
+                        initialize(plan, {
+                          mode: "snapshot",
+                          answers: data.answers!,
+                        }),
+                      );
+                    }
                     show("edit");
                   }}
                   disabled={busy}

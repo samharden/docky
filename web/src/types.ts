@@ -1,18 +1,93 @@
-export type Format =
-  "text" | "email" | "date" | "number" | "currency" | "phone";
+import {
+  MAX_DEFAULT_RULES,
+  MAX_QUESTIONS,
+  NO_MATCH_OPERATORS,
+  OPERATOR_LABELS,
+  TEXT_TRANSFORM_LABELS,
+  applyTextTransform,
+  compile,
+  edit,
+  formatReviewValue,
+  initialize,
+  localTodayISO,
+  parseDateKey,
+  parseDecimal,
+  ruleMatches,
+  ruleOperatorsFor,
+  toISODate,
+  toUSDate,
+  validateRules,
+  visibilityMatches,
+  visibilityOperatorsFor,
+  type Answers,
+  type DefaultOperator,
+  type DefaultRule,
+  type EditOptions,
+  type Format,
+  type InitializeMode,
+  type InitializeOptions,
+  type Plan,
+  type Result,
+  type RuleQuestion,
+  type State,
+  type TextTransform,
+  type Value,
+  type VisibilityOperator,
+} from "../../studio/portal/rules.mjs";
+
+export {
+  MAX_DEFAULT_RULES,
+  MAX_QUESTIONS,
+  NO_MATCH_OPERATORS,
+  OPERATOR_LABELS,
+  TEXT_TRANSFORM_LABELS,
+  applyTextTransform,
+  compile,
+  edit,
+  formatReviewValue,
+  initialize,
+  localTodayISO,
+  parseDateKey,
+  parseDecimal,
+  ruleMatches,
+  ruleOperatorsFor,
+  toISODate,
+  toUSDate,
+  validateRules,
+  visibilityMatches,
+  visibilityOperatorsFor,
+  type Answers,
+  type DefaultOperator,
+  type DefaultRule,
+  type EditOptions,
+  type Format,
+  type InitializeMode,
+  type InitializeOptions,
+  type Plan,
+  type Result,
+  type RuleQuestion,
+  type State,
+  type TextTransform,
+  type Value,
+  type VisibilityOperator,
+};
+
 export type Question = {
   id: string;
   prompt: string;
   format: Format;
+  transform?: TextTransform;
   type: "text" | "check" | "choice";
   preset?: string;
   options?: string[];
   group: string;
   required: boolean;
   when: string;
-  operator?:
-    "checked" | "unchecked" | "answered" | "equals" | "not_equals" | "contains";
+  operator?: VisibilityOperator;
   match?: string;
+  default?: string | boolean;
+  default_today?: boolean;
+  default_rules?: DefaultRule[];
   review: boolean;
 };
 export type Binding = { question: string; reason?: string };
@@ -36,7 +111,6 @@ export type Field = {
   option?: string;
   locationId?: string;
 };
-export type Answers = Record<string, string | boolean>;
 export type Scenario = { name: string; answers: Answers; expected?: Answers };
 export type Output = {
   pdf: string;
@@ -66,7 +140,45 @@ export type Placement = {
   label: string;
 };
 export type Part = { name: string; start: number; end: number };
+export type WordPreviewRun = {
+  text?: string;
+  field?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  font?: string;
+  size?: number;
+};
+export type WordPreviewBlock = {
+  kind?: "paragraph" | "heading1" | "heading2";
+  align?: "left" | "center" | "right";
+  list?: "bullet" | "number";
+  indentLeft?: number;
+  indentRight?: number;
+  firstLineIndent?: number;
+  runs: WordPreviewRun[];
+};
+export type WordEditIntent = "original" | "simplified-copy";
+export type HistoryEntry = {
+  rev: number;
+  created: string;
+  reviewer: string | null;
+  approved?: string | null;
+  current?: boolean;
+  status?: "current" | "restorable" | "copy-only" | "unavailable";
+  reason?: string;
+  sourceChanged?: boolean;
+  downloadable?: boolean;
+};
 export type Project = {
+  word?: boolean;
+  wordText?: string;
+  wordBlocks?: WordPreviewBlock[];
+  wordLayout?: { left?: number; right?: number; font?: string };
+  wordEditable?: boolean;
+  wordEditReasons?: string[];
+  canSaveInPlace?: boolean;
+  saveInPlaceReason?: string;
   parts?: Part[];
   jurisdiction?: string;
   flatSource?: string | null;
@@ -89,9 +201,10 @@ export type Project = {
   report: Report | null;
   reviewer: string;
   approved: string;
-  history: { rev: number; created: string; reviewer: string }[];
+  history: HistoryEntry[];
 };
 export type Summary = {
+  words?: number;
   id: string;
   name: string;
   documents: number;
@@ -100,6 +213,7 @@ export type Summary = {
   created: string;
 };
 export type DocumentEntry = {
+  word?: boolean;
   packet?: boolean;
   id: string;
   name: string;
@@ -120,6 +234,8 @@ export type Workspace = {
 export type InterviewSession = {
   revision: number;
   answers: Answers;
+  touched?: string[];
+  today?: string;
   tab: number;
   page: number;
   review: boolean;
@@ -193,41 +309,5 @@ export function intersects(first: Placement, second: Placement) {
           Math.min(y + h, b + d) > Math.max(y, b),
       ),
     )
-  );
-}
-
-export function visibleIds(questions: Question[], answers: Answers) {
-  const map = new Map(questions.map((q) => [q.id, q]));
-  const memo = new Map<string, boolean>();
-  function visible(q: Question): boolean {
-    if (memo.has(q.id)) return memo.get(q.id)!;
-    memo.set(q.id, false);
-    const v = answers[q.when],
-      t = String(v || "")
-        .trim()
-        .toLowerCase(),
-      m = (q.match || "").trim().toLowerCase();
-    const parent = map.get(q.when);
-    const ok =
-      !q.when ||
-      (!!parent &&
-        visible(parent) &&
-        {
-          checked: v === true,
-          unchecked: v !== true,
-          answered: !!t,
-          equals: t === m,
-          not_equals: !!t && t !== m,
-          contains: t.includes(m),
-        }[q.operator ?? "checked"]);
-    memo.set(q.id, ok);
-    return ok;
-  }
-  return new Set(questions.filter(visible).map((q) => q.id));
-}
-export function activeAnswers(questions: Question[], answers: Answers) {
-  const active = visibleIds(questions, answers);
-  return Object.fromEntries(
-    Object.entries(answers).filter(([k]) => active.has(k)),
   );
 }

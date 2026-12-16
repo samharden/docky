@@ -13,6 +13,7 @@ import { api } from "./types";
 
 import { Review } from "./Review";
 export type Submission = {
+  word?: boolean;
   review: string;
   parent?: string;
   id: string;
@@ -141,7 +142,7 @@ export function Submissions() {
             <h2>No submissions yet</h2>
             <p>
               Open an interview and select <b>Share</b> to create a magic link.
-              Completed PDFs will appear here.
+              Completed documents will appear here.
             </p>
           </section>
         ) : (
@@ -261,11 +262,16 @@ export function Submissions() {
                             "/pdf"
                           }
                           aria-label={
-                            "Download PDF for " + name + " · " + r.documentName
+                            (r.word
+                              ? "Download DOCX for "
+                              : "Download PDF for ") +
+                            name +
+                            " · " +
+                            r.documentName
                           }
                         >
                           <Download />
-                          PDF
+                          {r.word ? "DOCX" : "PDF"}
                         </a>
                       </div>
                     </article>

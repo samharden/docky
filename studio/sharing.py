@@ -32,6 +32,7 @@ from .model import (
     resolve,
     visible_ids,
 )
+from .word import MIME as WORD_MIME
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "studio" / "portal"
@@ -228,9 +229,14 @@ def recipient(db, get, worker, session, crypto_for):
 
     @portal.get("/{file}")
     def asset(file: str):
-        if file not in ("form.js", "form.css"):
+        if file not in ("form.js", "form.css", "rules.mjs"):
             raise HTTPException(404)
-        return FileResponse(ASSETS / file)
+        media_type = (
+            "text/javascript; charset=utf-8"
+            if file.endswith((".js", ".mjs"))
+            else "text/css; charset=utf-8"
+        )
+        return FileResponse(ASSETS / file, media_type=media_type)
 
     def lookup(con, digest):
         row = con.execute(
@@ -308,6 +314,7 @@ def recipient(db, get, worker, session, crypto_for):
         if action == "open":
             return {
                 "title": row["interview_name"],
+                **({"word": True} if info.get("word") else {}),
                 "pages": len(info["pages"]),
                 "expires": link["expires"],
                 "questions": questions(spec, info),
@@ -375,6 +382,8 @@ def recipient(db, get, worker, session, crypto_for):
             fresh = lookup(con, digest)
             check_draft(fresh, body)
             if action == "preview":
+                if info.get("word"):
+                    return {"text": result["text"]}
                 return {"png": result["png"], "overflow": bool(result.get("overflow"))}
             crypto = crypto_for(con)
             pdf = base64.b64decode(result["pdf"])
@@ -432,6 +441,10 @@ def recipient(db, get, worker, session, crypto_for):
 
 
 def download(pdf, lid):
+    if pdf.startswith(b"PK"):
+        return Response(pdf, media_type=WORD_MIME, headers={
+            "Content-Disposition": f'attachment; filename="completed-form-{lid[:8]}.docx"'
+        })
     return Response(
         pdf,
         media_type="application/pdf",
@@ -589,7 +602,7 @@ def install(app, db, get, current, worker, crypto_for):
             rows = con.execute("""
                 SELECT s.id,s.interview,s.rev,s.submitted,s.submitter,s.label,s.issues,s.review,s.parent,
                        w.id AS workspace,w.name AS project,i.name AS "interviewName",
-                       i.document AS document,p.name AS "documentName"
+                       i.document AS document,p.name AS "documentName",p.page_count AS pages
                 FROM invitations s
                 JOIN interviews i ON i.id=s.interview
                 JOIN workspaces w ON w.id=i.workspace
@@ -600,6 +613,8 @@ def install(app, db, get, current, worker, crypto_for):
             result = []
             for row in rows:
                 d = dict(row)
+                if d.pop("pages") == 0:
+                    d["word"] = True
                 doc_id = d.pop("document")
                 d["submitter"] = crypto.decrypt_text(
                     storage.ctx_invitation(
@@ -697,6 +712,12 @@ def install(app, db, get, current, worker, crypto_for):
                 raise HTTPException(409, "Older submissions only contain a PDF.")
             spec = Spec.model_validate_json(row["spec"])
             info = json.loads(row["info"])
+            if problem := spec.condition_problem(info):
+                raise HTTPException(
+                    409,
+                    "Cannot correct this submission because its pinned revision has an invalid condition: "
+                    + problem,
+                )
             validated(spec, info, body.answers)
             result = worker(
                 "render",
@@ -990,6 +1011,8 @@ def install(app, db, get, current, worker, crypto_for):
             data = base64.b64decode(worker("part", data, **parts[part - 1])["pdf"])
             lid = f"part-{part}"
         if page is not None:
+            if data.startswith(b"PK"):
+                return worker("page", data, page=page)
             if not 1 <= page <= 40:
                 raise HTTPException(404)
             return Response(

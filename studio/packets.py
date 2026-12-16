@@ -7,7 +7,7 @@ import re
 from fastapi import HTTPException
 from pydantic import Field
 
-from .model import Spec, Strict
+from .model import Spec, Strict, static_default_key
 
 
 class Part(Strict):
@@ -53,7 +53,7 @@ def plan(rows):
     for n, row in enumerate(rows, 1):
         info = json.loads(row["info"])
         spec = Spec.model_validate_json(row["spec"])
-        if info.get("parts") or not info["fields"]:
+        if info.get("parts") or info.get("word") or not info["fields"]:
             raise ValueError("Select individual fillable documents for a packet.")
         if set(spec.blockers(info)) - {"Review flagged questions."}:
             raise ValueError(
@@ -87,6 +87,11 @@ def plan(rows):
                     update={
                         "id": key,
                         "when": ids.get(q.when, ""),
+                        "default_rules": [
+                            r.model_copy(update={"when": ids[r.when]})
+                            for r in q.default_rules
+                            if r.when in ids
+                        ],
                         "group": (
                             f"{n} · " + row["document_name"][:32] + " · " + q.group
                         )[:80],
@@ -98,19 +103,31 @@ def plan(rows):
             bindings[f"f{len(bindings)}"] = old.model_copy(
                 update={"question": ids.get(old.question, "")}
             )
-    controls = {q.when for q in questions}
+    controls = {q.when for q in questions} | {
+        r.when for q in questions for r in q.default_rules
+    }
 
     def signature(q):
-        return q.type, q.format, q.preset, tuple(q.options), sources[q.id][1:]
+        return (
+            q.type,
+            q.format,
+            q.transform,
+            q.default_today,
+            static_default_key(q),
+            q.preset,
+            tuple(q.options),
+            sources[q.id][1:],
+        )
 
     for i, q in enumerate(questions):
-        if q.when or q.id in controls:
+        if q.when or q.default_rules or q.id in controls:
             continue
         candidates = [
             other
             for other in questions[:i]
             if sources[other.id][0] != sources[q.id][0]
             and not other.when
+            and not other.default_rules
             and other.id not in controls
             and signature(q) == signature(other)
         ]

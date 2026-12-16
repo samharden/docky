@@ -11,7 +11,7 @@ export function PacketBuilder({
   open: (p: Project) => void;
   back: () => void;
 }) {
-  const docs = w.documents.filter((d) => d.fields && !d.packet);
+  const docs = w.documents.filter((d) => d.fields && !d.packet && !d.word);
   const [name, setName] = useState((w.name + " packet").slice(0, 72));
   const [selection, setSelection] = useState<Record<string, string>>({});
   const [plan, setPlan] = useState<Plan>();

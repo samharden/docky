@@ -35,19 +35,76 @@ from .crypto import (
     validate_library_id,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+LEGACY_ENCRYPTED_SCHEMA_VERSION = 4
 
 DOMAIN_TABLES = (
     "workspaces",
     "projects",
     "interviews",
     "revisions",
+    "word_sources",
+    "revision_sources",
     "suites",
     "layouts",
     "outputs",
     "invitations",
     "jev_usage",
 )
+
+SQLITE_WORD_HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS word_sources(
+    id TEXT PRIMARY KEY,
+    document TEXT NOT NULL REFERENCES projects(id),
+    info TEXT NOT NULL,
+    source BLOB NOT NULL,
+    created TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(document, id)
+);
+CREATE INDEX IF NOT EXISTS word_sources_document ON word_sources(document);
+CREATE TABLE IF NOT EXISTS revision_sources(
+    project TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    document TEXT NOT NULL REFERENCES projects(id),
+    source_version TEXT,
+    status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'unavailable')),
+    PRIMARY KEY(project, rev),
+    FOREIGN KEY(project, rev) REFERENCES revisions(project, rev),
+    FOREIGN KEY(document, source_version) REFERENCES word_sources(document, id),
+    CHECK (
+        (status = 'available' AND source_version IS NOT NULL)
+        OR (status = 'unavailable' AND source_version IS NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS revision_sources_document ON revision_sources(document);
+"""
+
+POSTGRES_WORD_HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS word_sources(
+    id TEXT PRIMARY KEY,
+    document TEXT NOT NULL REFERENCES projects(id),
+    info TEXT NOT NULL,
+    source BYTEA NOT NULL,
+    created TEXT DEFAULT (CURRENT_TIMESTAMP::text),
+    UNIQUE(document, id)
+);
+CREATE INDEX IF NOT EXISTS word_sources_document ON word_sources(document);
+CREATE TABLE IF NOT EXISTS revision_sources(
+    project TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    document TEXT NOT NULL REFERENCES projects(id),
+    source_version TEXT,
+    status TEXT NOT NULL DEFAULT 'available' CHECK (status IN ('available', 'unavailable')),
+    PRIMARY KEY(project, rev),
+    FOREIGN KEY(project, rev) REFERENCES revisions(project, rev),
+    FOREIGN KEY(document, source_version) REFERENCES word_sources(document, id),
+    CHECK (
+        (status = 'available' AND source_version IS NOT NULL)
+        OR (status = 'unavailable' AND source_version IS NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS revision_sources_document ON revision_sources(document);
+"""
 
 SQLITE_SCHEMA = (
     auth.SCHEMA
@@ -151,6 +208,7 @@ CREATE TABLE IF NOT EXISTS invitations(
 CREATE INDEX IF NOT EXISTS submissions_by_time
     ON invitations(submitted DESC) WHERE submitted IS NOT NULL;
 """
+    + SQLITE_WORD_HISTORY_DDL
 )
 
 POSTGRES_SCHEMA = (
@@ -258,6 +316,7 @@ CREATE TABLE IF NOT EXISTS invitations(
 CREATE INDEX IF NOT EXISTS submissions_by_time
     ON invitations(submitted DESC) WHERE submitted IS NOT NULL;
 """
+    + POSTGRES_WORD_HISTORY_DDL
 )
 
 
@@ -298,6 +357,20 @@ def ctx_interview(
 def ctx_project(library_id: str, project_id: str, field: str) -> FieldContext:
     vtype = {"name": "text", "info": "json", "source": "bytes"}[field]
     return FieldContext(library_id, "projects", project_id, "", field, vtype)
+
+
+def ctx_word_source(
+    library_id: str, document_id: str, version_id: str, field: str
+) -> FieldContext:
+    vtype = {"info": "json", "source": "bytes"}[field]
+    return FieldContext(
+        library_id,
+        "word_sources",
+        version_id,
+        f"document={document_id}",
+        field,
+        vtype,
+    )
 
 
 def ctx_revision(
@@ -371,7 +444,8 @@ def ctx_jev_usage(
 def derived_project_counts(info: dict[str, Any]) -> tuple[int, int, int]:
     """Compute narrow non-sensitive structural counts from project info."""
     return (
-        len(info.get("pages") or ()),
+        # Word has one flowing preview and no fixed pages.
+        0 if info.get("word") else len(info.get("pages") or ()),
         len(info.get("fields") or ()),
         len(info.get("parts") or ()),
     )
@@ -421,6 +495,18 @@ def has_library_meta(con, *, is_postgres: bool = False) -> bool:
     return bool(con.execute("SELECT 1 FROM library_meta WHERE id=1").fetchone())
 
 
+def has_word_history_schema(con, *, is_postgres: bool = False) -> bool:
+    """Return True only when versioned Word source tables (schema v5) are present."""
+    tables = existing_tables(con, is_postgres=is_postgres)
+    if not {"word_sources", "revision_sources"} <= tables:
+        return False
+    if not is_postgres:
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        if version != SCHEMA_VERSION:
+            return False
+    return True
+
+
 def ensure_sqlite_schema(con, home: Path) -> None:
     """Validate SQLite database state without auto-migrating legacy data."""
     con.execute("PRAGMA foreign_keys=ON")
@@ -429,13 +515,20 @@ def ensure_sqlite_schema(con, home: Path) -> None:
         con.execute("SELECT 1 FROM library_meta WHERE id=1").fetchone()
     )
     if meta_exists:
-        # Already encrypted; ensure v4 schema integrity without touching data.
+        # Already encrypted; allow v4 (upgrade required for in-place Word saves)
+        # or v5 without silently rewriting an existing library at startup.
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version != SCHEMA_VERSION:
-            raise KeyMismatchError(
-                "Encrypted database schema version is incompatible with this version of Docky."
-            )
-        return
+        if version == SCHEMA_VERSION:
+            if not {"word_sources", "revision_sources"} <= tables:
+                raise KeyMismatchError(
+                    "Encrypted database is missing Word revision history tables."
+                )
+            return
+        if version == LEGACY_ENCRYPTED_SCHEMA_VERSION:
+            return
+        raise KeyMismatchError(
+            "Encrypted database schema version is incompatible with this version of Docky."
+        )
     if has_domain_rows(con, is_postgres=False):
         raise UnmigratedLibraryError()
     # Brand-new or empty DB: ensure no stray trust binding expects an existing DB.

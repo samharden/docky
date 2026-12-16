@@ -142,8 +142,16 @@ export function Share({ p, close }: { p: Project; close: () => void }) {
           <>
             <p>
               One recipient per link. Anyone with this link can resume saved
-              answers and submit once. You’ll receive the completed PDF here.
+              answers and submit once. You’ll receive the completed{" "}
+              {p.word ? "Word document" : "PDF"} here.
             </p>
+            {p.word && (
+              <p className="ai-meter">
+                Recipients can download the filled Word file, including its
+                formatting and document properties. Use a clean blank template
+                without private metadata.
+              </p>
+            )}
             {!data?.hosted && (
               <div className="row wrap">
                 <button
@@ -268,7 +276,7 @@ export function Share({ p, close }: { p: Project; close: () => void }) {
             {l.submitted ? (
               <a href={"/api/" + url + "/" + l.id + "/pdf"}>
                 <Download />
-                PDF
+                {p.word ? "DOCX" : "PDF"}
               </a>
             ) : (
               l.status === "Active" && (

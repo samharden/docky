@@ -6,7 +6,7 @@ import zipfile
 
 import yaml
 
-from .model import FRUIT
+from .model import FRUIT, question_options
 
 
 def plain(value):
@@ -40,6 +40,8 @@ def package(state, source, license_text):
             "field": "docky_" + q.id,
             "required": q.required,
         }
+        if options := question_options(q):
+            control["choices"] = [plain(option) for option in options]
         if q.type == "check":
             control["datatype"] = "yesno"
         if q.when:

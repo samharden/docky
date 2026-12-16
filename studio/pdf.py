@@ -580,6 +580,34 @@ def generate(data, info, spec, answers, expected=None):
 def main():
     req = json.load(sys.stdin)
     data = base64.b64decode(req["data"])
+    if data.startswith(b"PK") and req["op"] != "import-da":
+        from . import word
+
+        try:
+            return word.run(req, data)
+        except word.WordError as exc:
+            raise FormError(str(exc)) from None
+        except Exception:  # noqa: BLE001 - avoid echoing document content
+            raise FormError("Could not process this Word template. Use a standard DOCX with simple fields.") from None
+    if req["op"] == "import-da":
+        from . import import_da
+
+        try:
+            pdf, filename, inputs, mappings = import_da.unpack(data, req["limit"])
+            info = inspect(pdf)
+            spec = import_da.translate(info, inputs, mappings)
+            return {
+                "pdf": base64.b64encode(pdf).decode(),
+                "filename": filename,
+                "info": info,
+                "spec": spec.model_dump(),
+            }
+        except (import_da.ImportProblem, FormError) as exc:
+            raise FormError(str(exc)) from None
+        except Exception:  # noqa: BLE001 - do not expose uploaded content
+            raise FormError(
+                "Invalid docassemble package or incompatible interview fields."
+            ) from None
     if req["op"] in ("combine", "part"):
         writer = PdfWriter()
         if req["op"] == "combine":

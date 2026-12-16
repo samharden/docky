@@ -13,7 +13,155 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { api, type Project, type Workspace, type DocumentEntry } from "./types";
+import {
+  api,
+  type Project,
+  type Workspace,
+  type DocumentEntry,
+  type WordEditIntent,
+} from "./types";
+
+export type WordReviseOpStatus = {
+  status: "committed" | "not_found" | "unknown";
+  certain: boolean;
+  bootId?: string;
+  projectId?: string;
+  revision?: number;
+  name?: string;
+  mode?: "replace" | "copy";
+};
+
+export async function checkWordCapability(
+  options:
+    | boolean
+    | { requireEditor?: boolean; requireRevisionHistory?: boolean } = false,
+): Promise<{ bootId?: string; hosted?: boolean }> {
+  const requireEditor =
+    typeof options === "boolean" ? options : Boolean(options.requireEditor);
+  const requireRevisionHistory =
+    typeof options === "boolean"
+      ? false
+      : Boolean(options.requireRevisionHistory);
+  // The local server can serve a rebuilt UI while still running older Python
+  // code. Recheck on retry so a server restart doesn't cost the author a draft.
+  const server = await api<{
+    wordInterviews?: boolean;
+    wordEditor?: boolean;
+    wordRevisionHistory?: number;
+    bootId?: string;
+    hosted?: boolean;
+  }>("health");
+  const hasHistory =
+    typeof server.wordRevisionHistory === "number" &&
+    server.wordRevisionHistory >= 1;
+  if (
+    !server.wordInterviews ||
+    (requireEditor && !server.wordEditor) ||
+    (requireRevisionHistory && !hasHistory)
+  ) {
+    if (requireRevisionHistory && server.wordEditor && !hasHistory) {
+      throw Error(
+        server.hosted
+          ? "This server needs an update or schema upgrade before in-place Word saves or source-changing restores can preserve history. Keep this window open, save as a copy, or retry after the update."
+          : "The running Docky server needs an update or schema upgrade before in-place Word saves or source-changing restores can preserve history. Keep this window open, restart Docky with ./start (or run upgrade-schema), then try again.",
+      );
+    }
+    throw Error(
+      server.hosted
+        ? "This server needs an update to save Word interviews. Keep this window open and retry after the update."
+        : "The running Docky server needs an update to save Word edits. Keep this window open, restart Docky with ./start, then try again.",
+    );
+  }
+  return { bootId: server.bootId, hosted: server.hosted };
+}
+
+export async function createWordProject(
+  file: File,
+  meta?: unknown,
+  workspace?: string,
+): Promise<Project> {
+  await checkWordCapability({ requireEditor: meta !== undefined });
+  const form = new FormData();
+  form.append("file", file);
+  if (meta !== undefined) form.append("meta", JSON.stringify(meta));
+  return api<Project>(
+    "projects" + (workspace ? "?workspace=" + workspace : ""),
+    form,
+  );
+}
+
+export async function checkWordReviseOperation(
+  pid: string,
+  operationId: string,
+): Promise<WordReviseOpStatus> {
+  return api<WordReviseOpStatus>(
+    `projects/${pid}/revise-word/${encodeURIComponent(operationId)}`,
+  );
+}
+
+export async function reviseWordProject(
+  pid: string,
+  revision: number,
+  workspace: string,
+  file: File,
+  meta?: unknown,
+  options?: {
+    mode?: "replace" | "copy";
+    name?: string;
+    intent?: WordEditIntent;
+    sourceHash?: string;
+    document?: string;
+    operationId?: string;
+    onBootId?: (bootId?: string) => void;
+  },
+): Promise<Project> {
+  const intent: WordEditIntent = options?.intent ?? "simplified-copy";
+  const effectiveMode: "replace" | "copy" =
+    options?.mode === "replace" && intent === "original" ? "replace" : "copy";
+  const cap = await checkWordCapability({
+    requireEditor: true,
+    requireRevisionHistory: effectiveMode === "replace",
+  });
+  options?.onBootId?.(cap.bootId);
+  const form = new FormData();
+  form.append("file", file);
+  form.append("revision", String(revision));
+  form.append("workspace", workspace);
+  form.append("mode", effectiveMode);
+  form.append("intent", intent);
+  if (meta !== undefined) form.append("meta", JSON.stringify(meta));
+  if (options?.name) form.append("name", options.name);
+  if (options?.sourceHash) form.append("source_hash", options.sourceHash);
+  if (options?.document) form.append("document", options.document);
+  if (options?.operationId) form.append("operation_id", options.operationId);
+  return api<Project>(`projects/${pid}/revise-word`, form);
+}
+
+export async function restoreProjectRevision(
+  pid: string,
+  revision: number,
+  targetRev: number,
+  options?: {
+    isWord?: boolean;
+    sourceChanged?: boolean;
+    mode?: "restore" | "copy";
+    name?: string;
+  },
+): Promise<Project> {
+  const mode = options?.mode ?? "restore";
+  if (options?.isWord && (options?.sourceChanged || mode === "copy")) {
+    await checkWordCapability({ requireRevisionHistory: true });
+  }
+  const body: Record<string, unknown> = {
+    revision,
+    restore: targetRev,
+  };
+  if (mode === "copy") {
+    body.mode = "copy";
+    if (options?.name) body.name = options.name;
+  }
+  return api<Project>(`projects/${pid}/restore`, body);
+}
 
 export async function uploadFiles(
   files: File[],
@@ -22,6 +170,9 @@ export async function uploadFiles(
 ) {
   let first: Project | undefined;
   const errors: string[] = [];
+  if (files.some((file) => /\.docx$/i.test(file.name))) {
+    await checkWordCapability();
+  }
   for (const [index, file] of files.entries()) {
     progress?.("Reading file " + (index + 1) + " of " + files.length);
     const form = new FormData();
@@ -38,13 +189,15 @@ export async function uploadFiles(
     }
   }
   if (!first)
-    throw Error(errors.join(" · ") || "Choose a PDF, scan or Docky package.");
+    throw Error(
+      errors.join(" · ") || "Choose a PDF, Word template, scan or package.",
+    );
   return { first, errors };
 }
 
 export type Manager = { data: Workspace; rename?: boolean; errors?: string[] };
 type Edit = {
-  kind: "project" | "PDF" | "interview" | "new";
+  kind: "project" | "Word template" | "PDF" | "interview" | "new";
   name: string;
   doc?: DocumentEntry;
   interview?: string;
@@ -178,7 +331,8 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
               <h2>{w.name}</h2>
               {pencil({ kind: "project", name: w.name })}
               <div className="grow" />
-              {w.documents.filter((d) => d.fields && !d.packet).length >= 2 && (
+              {w.documents.filter((d) => d.fields && !d.packet && !d.word)
+                .length >= 2 && (
                 <button
                   disabled={!!busy}
                   className="tinted"
@@ -189,8 +343,10 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
               )}
             </div>
             <p>
-              {w.documents.length} PDF{w.documents.length === 1 ? "" : "s"} ·{" "}
-              {count} interview{count === 1 ? "" : "s"}
+              {w.documents.length}{" "}
+              {w.documents.some((d) => d.word) ? "document" : "PDF"}
+              {w.documents.length === 1 ? "" : "s"} · {count} interview
+              {count === 1 ? "" : "s"}
             </p>
           </>
         )}
@@ -235,7 +391,10 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
                   await api(base + "/rename", {
                     name,
                     interview: edit.interview,
-                    document: edit.kind === "PDF" ? edit.doc!.id : undefined,
+                    document:
+                      edit.kind === "PDF" || edit.kind === "Word template"
+                        ? edit.doc!.id
+                        : undefined,
                   }),
                 );
                 back();
@@ -255,8 +414,8 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
           <label>
             {edit.kind === "new"
               ? "Interview"
-              : edit.kind === "PDF"
-                ? "PDF"
+              : edit.kind === "PDF" || edit.kind === "Word template"
+                ? edit.kind
                 : edit.kind === "project"
                   ? "Project"
                   : "Interview"}{" "}
@@ -275,7 +434,9 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
               <label>
                 Start with
                 <select name="copy">
-                  <option value="">Original PDF fields</option>
+                  <option value="">
+                    Original {edit.doc?.word ? "Word" : "PDF"} fields
+                  </option>
                   {edit.doc!.interviews.map((i) => (
                     <option key={i.id} value={i.id}>
                       Copy mapping from {i.name} · r{i.rev}
@@ -326,10 +487,17 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
                   </span>
                   <div className="grow">
                     <b>{doc.name}</b>
-                    {pencil({ kind: "PDF", name: doc.name, doc })}
+                    {pencil({
+                      kind: doc.word ? "Word template" : "PDF",
+                      name: doc.name,
+                      doc,
+                    })}
                     <small>
-                      {doc.pages} page{doc.pages === 1 ? "" : "s"} ·{" "}
-                      {doc.fields} fields
+                      {doc.word
+                        ? "Word template"
+                        : doc.pages +
+                          (doc.pages === 1 ? " page" : " pages")}{" "}
+                      · {doc.fields} fields
                       {added === doc.id ? " · Just added" : ""}
                     </small>
                   </div>
@@ -390,7 +558,7 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
             <input
               type="file"
               hidden
-              accept=".pdf,.jpg,.jpeg,.png,.zip"
+              accept=".pdf,.jpg,.jpeg,.png,.zip,.docx"
               multiple
               ref={input}
               onChange={(e) => {
@@ -399,14 +567,14 @@ export function ProjectFiles({ initial, active, close, open, changed }: Props) {
               }}
             />
             <small className="grow">
-              Each new PDF starts with its own interview.
+              Add a PDF or Word template to start another interview.
             </small>
             <button
               disabled={!!busy}
               className="primary"
               onClick={() => input.current?.click()}
             >
-              <UploadCloud /> Add PDFs
+              <UploadCloud /> Add PDFs or Word files
             </button>
           </div>
         </>

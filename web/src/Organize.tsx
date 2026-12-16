@@ -666,7 +666,7 @@ export function Organize({
       <div className="ai-body organize">
         <div className="org-summary">
           <div>
-            <strong>{p.fields.length}</strong> PDF fields
+            <strong>{p.fields.length}</strong> {p.word ? "Word" : "PDF"} fields
           </div>
           <div>
             <strong>{total}</strong> Questions now

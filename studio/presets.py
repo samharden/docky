@@ -187,27 +187,24 @@ def detect_jurisdiction(text: str) -> str:
 
 def default_preset(label: str, jurisdiction: str = "") -> str:
     """Suggest a built-in dropdown preset for a blank text field label."""
-    text = re.sub(r"[_\s]+", " ", label.lower()).strip()
-    if not text:
-        return ""
+    # Only recognizable field captions imply a closed list. In particular,
+    # "State the reasons..." is a request for prose, and a county of birth
+    # need not lie in the court's jurisdiction.
+    text = re.sub(r"[_\s]+", " ", label.lower()).strip(" :.?")
     if (
         jurisdiction
         and f"counties:{jurisdiction}" in PRESETS
-        and re.search(r"\b(county|parish)\b", text)
-        and not re.search(r"\b(city|state|zip|postal|country|account)\b", text)
+        and re.fullmatch(
+            r"(?:name of |filing |court )?(?:county|parish)(?: name| of filing)?", text
+        )
     ):
         return f"counties:{jurisdiction}"
-    if (
-        jurisdiction == "FL"
-        and re.search(r"\bjudicial\s+circuit\b", text)
-    ):
+    if jurisdiction == "FL" and re.fullmatch(r"judicial circuit(?: number)?", text):
         return "fl_circuits"
-    if (
-        re.search(r"\bstate\b", text)
-        and not re.search(
-            r"\b(city|zip|postal|county|street|address|statement|estate|status|united|country|explain|describe)\b",
-            text,
-        )
+    if re.fullmatch(
+        r"(?:name of |mailing |residential |home |us |u\.s\. )?state"
+        r"(?: name| of (?:residence|nonlawyer|petitioner|respondent))?",
+        text,
     ):
         return "us_states"
     return ""

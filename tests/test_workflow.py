@@ -109,6 +109,13 @@ def test_release_into_clean_workspace(client, monkeypatch, tmp_path, fixture):
             ]
         )
     da = client.get(url + "/export/2?docassemble=true")
+    copy_da = upload(client, "draft.zip", da.content)
+    assert not copy_da["approved"] and not copy_da["report"]
+    assert copy_da["hash"] == p["hash"]
+    assert all(q["review"] for q in copy_da["spec"]["questions"])
+    assert {k: b["question"] for k, b in copy_da["spec"]["bindings"].items()} == {
+        k: b["question"] for k, b in p["spec"]["bindings"].items()
+    }
     with zipfile.ZipFile(BytesIO(da.content)) as z:
         assert tomllib.loads(z.read("pyproject.toml").decode())["project"][
             "dependencies"
@@ -554,3 +561,79 @@ def test_upgrade_legacy_project_keeps_ids_and_revisions(tmp_path, monkeypatch):
             assert len(state["history"]) == 2 and state["revision"] == 2
             assert c.get("/api/projects").json()[0]["interviews"] == 1
             assert c.get("/api/projects/" + legacy + "/pdf/source").content == data
+
+
+def test_docassemble_from_external_interview(client):
+    import zipfile
+
+    def bundle(yaml, extra=None):
+        out = BytesIO()
+        with zipfile.ZipFile(out, "w") as z:
+            prefix = "example-main/docassemble/example/data/"
+            z.writestr(prefix + "questions/ask.yaml", yaml)
+            z.writestr(
+                prefix + "templates/form.pdf", (forms / "fruits.pdf").read_bytes()
+            )
+            if extra:
+                z.writestr(prefix + extra, yaml)
+        return out.getvalue()
+
+    source = """
+question: Favorite fruit
+fields:
+  - First fruit: first
+    required: false
+    choices: [Apple, Banana]
+  - label: Second fruit
+    field: second
+---
+mandatory: true
+question: Done
+attachment:
+  pdf template file: form.pdf
+  fields:
+    fruit_one: ${ first }
+    fruit_two: ${ second }
+    fruit_three: ${ first }
+    fruit_four: ${ second }
+"""
+    p = upload(client, "example.zip", bundle(source))
+    spec = p["spec"]
+    assert spec["questions"][0]["options"] == ["Apple", "Banana"]
+    assert spec["bindings"]["f0"] == spec["bindings"]["f2"]
+    assert len(spec["questions"]) == 2
+    for q in spec["questions"]:
+        q["review"] = False
+    url = "/api/projects/" + p["id"]
+    assert (
+        client.post(url + "/save", json={"revision": 1, "spec": spec}).status_code
+        == 200
+    )
+    result = client.post(
+        url + "/render",
+        json={
+            "revision": 2,
+            "answers": {
+                spec["questions"][0]["id"]: "Apple",
+                spec["questions"][1]["id"]: "Pear",
+            },
+        },
+    )
+    assert result.json()["stored"] == {
+        "f0": "Apple",
+        "f1": "Pear",
+        "f2": "Apple",
+        "f3": "Pear",
+    }
+
+    for invalid in (
+        bundle("code: |\n  pass\n---\n" + source),
+        bundle(source.replace("${ first }", "${ first.upper() }")),
+        bundle(source.replace("fruit_one", "absent")),
+        bundle(source.replace("first\n", "&other first\n")),
+        bundle(source, "questions/another.yml"),
+        bundle(source, "../other"),
+    ):
+        response = client.post("/api/projects", files={"file": ("bad.zip", invalid)})
+        assert response.status_code == 422, response.text
+    assert len(client.get("/api/projects").json()) == 1

@@ -19,6 +19,8 @@ import {
 } from "lucide-react";
 import {
   locations,
+  validateRules,
+  visibilityOperatorsFor,
   type Field,
   type Project,
   type Question,
@@ -26,6 +28,16 @@ import {
 } from "./types";
 
 import { Modal } from "./AISettings";
+import {
+  DefaultRulesEditor,
+  DefaultValueInput,
+  TextTransformSelect,
+  defaultBadge,
+  defaultRulesValid,
+  defaultSummary,
+  describeDefaultRule,
+  transformLabel,
+} from "./DefaultValueInput";
 import { Organize, useOrganizer } from "./Organize";
 import {
   parseCustomOptions,
@@ -37,7 +49,7 @@ import {
 } from "./presets";
 import { SmartMapping, FormatSelect, types } from "./SmartMapping";
 
-function PresetSelect({
+export function PresetSelect({
   ariaLabel,
   value,
   allowFreeText,
@@ -114,6 +126,7 @@ function AddChoiceModal({
   const [group, setGroup] = useState(defaultGroup);
   const [source, setSource] = useState("__custom__");
   const [rawOptions, setRawOptions] = useState("");
+  const [defaultValue, setDefaultValue] = useState("");
   const [required, setRequired] = useState(false);
 
   const parsed = parseCustomOptions(rawOptions);
@@ -121,6 +134,10 @@ function AddChoiceModal({
     source === "__custom__" ? validateCustomOptions(parsed) : "";
   const presetItems =
     source && source !== "__custom__" ? (catalog?.options[source] ?? []) : [];
+  const availableOptions = source === "__custom__" ? parsed : presetItems;
+  const effectiveDefault = availableOptions.includes(defaultValue)
+    ? defaultValue
+    : "";
   const valid =
     prompt.trim().length > 0 &&
     group.trim().length > 0 &&
@@ -143,6 +160,8 @@ function AddChoiceModal({
             format: "text",
             preset: source === "__custom__" ? "" : source,
             options: source === "__custom__" ? parsed : [],
+            default: effectiveDefault,
+            default_today: false,
             required,
             when: "",
             review: false,
@@ -230,6 +249,18 @@ function AddChoiceModal({
               Customize list
             </button>
           </div>
+        )}
+        {availableOptions.length > 0 && (
+          <DefaultValueInput
+            type="choice"
+            format="text"
+            options={availableOptions}
+            value={effectiveDefault}
+            defaultToday={false}
+            onChange={({ default: d }) =>
+              setDefaultValue(typeof d === "string" ? d : "")
+            }
+          />
         )}
         <label className="check">
           <input
@@ -350,16 +381,29 @@ export function Mapper({
       ? questionOptions(whenQuestion, fields(whenQuestion.id), presets)
       : [];
     const hasDependents =
-      !!q && draft.questions.some((t) => t.when === q.id);
+      !!q &&
+      draft.questions.some(
+        (t) =>
+          t.when === q.id ||
+          (t.default_rules ?? []).some((r) => r.when === q.id),
+      );
+    const otherQuestions = q
+      ? draft.questions.filter((t) => t.id !== q.id)
+      : [];
+    const optionsFor = (item: Question) =>
+      questionOptions(item, item.id === q?.id ? shown : fields(item.id), presets);
+    const rulesError = validateRules(draft.questions);
     const valid =
       shown.every(
         (f) =>
           draft.bindings[f.id].question || draft.bindings[f.id].reason?.trim(),
       ) &&
+      !rulesError &&
       (!q ||
         (q.group.trim() &&
           q.prompt.trim() &&
           !customError &&
+          defaultRulesValid(q.default_rules, otherQuestions) &&
           (!standaloneChoice || !!q.preset || parsedCustom.length >= 2)));
     return (
       <>
@@ -389,6 +433,14 @@ export function Mapper({
                 <FormatSelect
                   value={q.format}
                   change={(format) => {
+                    if (format !== q.format) {
+                      q.default = "";
+                      q.default_today = false;
+                      q.default_rules = [];
+                      if (format !== "text" && format !== "email") {
+                        q.transform = "";
+                      }
+                    }
                     q.format = format;
                     if (format !== "text") {
                       q.preset = "";
@@ -418,11 +470,45 @@ export function Mapper({
                           ? q.options
                           : [];
                         q.options = initialOpts;
+                        if (
+                          typeof q.default === "string" &&
+                          q.default &&
+                          !initialOpts.includes(q.default)
+                        ) {
+                          q.default = "";
+                        }
+                        if (q.default_rules?.length) {
+                          q.default_rules = q.default_rules.map((r) =>
+                            typeof r.value === "string" &&
+                            r.value &&
+                            !initialOpts.includes(r.value)
+                              ? { ...r, value: "" }
+                              : r,
+                          );
+                        }
                         setCustomMode(true);
                         setCustomText(initialOpts.join("\n"));
                       } else {
                         q.preset = next;
                         q.options = [];
+                        const nextOpts = next ? (presets?.options[next] ?? []) : [];
+                        if (
+                          next &&
+                          typeof q.default === "string" &&
+                          q.default &&
+                          !nextOpts.includes(q.default)
+                        ) {
+                          q.default = "";
+                        }
+                        if (next && q.default_rules?.length) {
+                          q.default_rules = q.default_rules.map((r) =>
+                            typeof r.value === "string" &&
+                            r.value &&
+                            !nextOpts.includes(r.value)
+                              ? { ...r, value: "" }
+                              : r,
+                          );
+                        }
                         setCustomMode(false);
                         setCustomText("");
                       }
@@ -442,7 +528,24 @@ export function Mapper({
                         const raw = e.target.value;
                         setCustomText(raw);
                         q.preset = "";
-                        q.options = parseCustomOptions(raw);
+                        const nextOpts = parseCustomOptions(raw);
+                        q.options = nextOpts;
+                        if (
+                          typeof q.default === "string" &&
+                          q.default &&
+                          !nextOpts.includes(q.default)
+                        ) {
+                          q.default = "";
+                        }
+                        if (q.default_rules?.length) {
+                          q.default_rules = q.default_rules.map((r) =>
+                            typeof r.value === "string" &&
+                            r.value &&
+                            !nextOpts.includes(r.value)
+                              ? { ...r, value: "" }
+                              : r,
+                          );
+                        }
                         update();
                       }}
                     />
@@ -476,6 +579,40 @@ export function Mapper({
                 )}
               </div>
             )}
+            {q.type === "text" &&
+              (q.format === "text" || q.format === "email") && (
+                <TextTransformSelect
+                  value={q.transform}
+                  onChange={(transform) => {
+                    q.transform = transform;
+                    update();
+                  }}
+                />
+              )}
+            <DefaultValueInput
+              type={q.type}
+              format={q.format}
+              options={questionOptions(q, shown, presets)}
+              multiline={isMultiline}
+              value={q.default ?? ""}
+              defaultToday={Boolean(q.default_today)}
+              onChange={(patch) => {
+                q.default = patch.default;
+                q.default_today = patch.default_today;
+                update();
+              }}
+            />
+            <DefaultRulesEditor
+              question={q}
+              otherQuestions={otherQuestions}
+              optionsFor={optionsFor}
+              multiline={isMultiline}
+              rules={q.default_rules ?? []}
+              onChange={(nextRules) => {
+                q.default_rules = nextRules;
+                update();
+              }}
+            />
             {p.flatSource && shown.length > 0 && (
               <small>
                 To change the PDF field itself, return to Map fields and choose
@@ -555,20 +692,11 @@ export function Mapper({
                       update();
                     }}
                   >
-                    {spec.questions.find((t) => t.id === q.when)?.type ===
-                    "check" ? (
-                      <>
-                        <option value="checked">Is checked</option>
-                        <option value="unchecked">Is unchecked</option>
-                      </>
-                    ) : (
-                      <>
-                        <option value="answered">Has an answer</option>
-                        <option value="equals">Equals</option>
-                        <option value="not_equals">Does not equal</option>
-                        <option value="contains">Contains</option>
-                      </>
-                    )}
+                    {visibilityOperatorsFor(whenQuestion).map((op) => (
+                      <option key={op.value} value={op.value}>
+                        {op.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 {["equals", "not_equals", "contains"].includes(
@@ -618,9 +746,11 @@ export function Mapper({
           return (
             <div className="card" key={f.id}>
               <b>
-                {Array.from(
-                  new Set(locations(f).map((spot) => "p" + spot.page)),
-                ).join(", ")}{" "}
+                {p.word
+                  ? "Word placeholder"
+                  : Array.from(
+                      new Set(locations(f).map((spot) => "p" + spot.page)),
+                    ).join(", ")}{" "}
                 · {f.name}
               </b>
               <p>Source label · {f.label}</p>
@@ -704,6 +834,11 @@ export function Mapper({
             </div>
           );
         })}
+        {rulesError && (
+          <div role="alert" className="ai-error">
+            {rulesError}
+          </div>
+        )}
         <div className="actions">
           {standaloneChoice && (
             <button
@@ -735,12 +870,32 @@ export function Mapper({
                 if (customMode) {
                   q.preset = "";
                   q.options = parseCustomOptions(customText);
+                  if (
+                    typeof q.default === "string" &&
+                    q.default &&
+                    !q.options.includes(q.default)
+                  ) {
+                    q.default = "";
+                  }
+                  if (q.default_rules?.length) {
+                    q.default_rules = q.default_rules.map((r) =>
+                      typeof r.value === "string" &&
+                      r.value &&
+                      !q.options!.includes(r.value)
+                        ? { ...r, value: "" }
+                        : r,
+                    );
+                  }
                 }
               }
               draft.questions = draft.questions.filter(
                 (t) =>
                   destinations.includes(t.id) ||
-                  draft.questions.some((b) => b.when === t.id) ||
+                  draft.questions.some(
+                    (b) =>
+                      b.when === t.id ||
+                      (b.default_rules ?? []).some((r) => r.when === t.id),
+                  ) ||
                   (t.type === "choice" &&
                     (!!t.preset || (t.options?.length ?? 0) >= 2)),
               );
@@ -787,9 +942,15 @@ export function Mapper({
         )}
       </div>
       <p>
-        {p.fields.length} PDF field{p.fields.length === 1 ? "" : "s"} ·{" "}
-        {p.pages.length} page{p.pages.length === 1 ? "" : "s"} · Select a
-        question to see its destinations.
+        {p.word ? (
+          p.fields.length + " Word fields · " + p.pages[0] + " locations"
+        ) : (
+          <>
+            {p.fields.length} PDF field{p.fields.length === 1 ? "" : "s"} ·{" "}
+            {p.pages.length} page{p.pages.length === 1 ? "" : "s"}
+          </>
+        )}{" "}
+        · Select a question to see its destinations.
       </p>
       <div className="org-bar">
         <div className="row wrap">
@@ -818,7 +979,7 @@ export function Mapper({
         </div>
         <small className="org-disclosure">
           Sends form metadata to TypeSafe and may incur charges. No answers or
-          PDF pages are sent.
+          document pages are sent.
         </small>
       </div>
       {p.flatSource && (
@@ -916,6 +1077,8 @@ export function Mapper({
                   q.format !== "text" && <small>{q.format}</small>
                 )}
                 {q.review && <AlertTriangle color="#b66412" />}
+                {defaultBadge(q) && <small>{defaultBadge(q)}</small>}
+                {!!q.default_rules?.length && <small>Default rules</small>}
                 {q.when && <small>Conditional</small>}
                 {linked.length > 0 && (
                   <em>
@@ -946,7 +1109,11 @@ export function Mapper({
                       onClick={() => select(q.id, f)}
                       title={f.label}
                     >
-                      <span>p{f.page}</span>
+                      <span>
+                        {p.word
+                          ? "#" + (Number(f.locationId?.split("-").pop()) + 1)
+                          : "p" + f.page}
+                      </span>
                       {f.name}
                       {f.option ? " · " + f.option : ""}
                     </button>
@@ -964,6 +1131,17 @@ export function Mapper({
                       {q.options.length > 4 ? "…" : ""})
                     </p>
                   )}
+                  {defaultSummary(q) && (
+                    <p>Default · {defaultSummary(q)}</p>
+                  )}
+                  {q.transform && (
+                    <p>Text transform · {transformLabel(q.transform)}</p>
+                  )}
+                  {(q.default_rules ?? []).map((rule, rIdx) => (
+                    <p key={rIdx}>
+                      {describeDefaultRule(rule, q, spec.questions)}
+                    </p>
+                  ))}
                   {q.when && (
                     <p>
                       Shown when{" "}
