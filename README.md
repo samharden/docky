@@ -265,7 +265,7 @@ Follow the step-by-step **[Vercel deployment guide](docs/VERCEL.md)**. In short,
 
 ## Acknowledgments
 
-OpenAI Codex and Google Gemini assisted with implementation, testing and documentation.
+OpenAI Codex, Google Gemini and Anthropic Claude Code assisted with implementation, testing and documentation.
 
 ## License
 
